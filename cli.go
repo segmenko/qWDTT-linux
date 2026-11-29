@@ -88,8 +88,11 @@ Connection:
                                 Requires autoswitch daemon to be running
    log [profile] [-n N] [-f]   Show daemon log file (default: autoswitch or active) (alias: lg)
                                -n N: show last N lines; -f: follow in real-time
-  debug                       Show debug information about current connection(s) (alias: deb)
-                               (e.g., watch -n 1 qwdtt debug)
+   debug                       Show debug information about current connection(s) (alias: deb)
+                                (e.g., watch -n 1 qwdtt debug)
+                                --proto tcp,tls,ws,http1,http2,http3,smtp,ssh: test protocols sequentially (default: all)
+                                 --target host:port: host:port to test against (defaults to harizma.ai:443)
+                                --timeout N: dial/handshake timeout in seconds (default: 2)
   test [profile1 or link...] [--ro] [--enabled] [--disabled] [--group GROUP] [--sub]
                                  Test profile(s) connectivity (VKAuth, Workers, Connect, InternetCheck)
                                  Without args: test all profiles
@@ -179,7 +182,11 @@ Examples:
   qwdtt con --mode socks           # SOCKS5 mode with default port 9050
   qwdtt con --mode socks --socks-port 9051 # SOCKS5 with 9051 port
   qwdtt con --mode raw -bl ya.ru   # Raw mode with bypass tunnel (black list) for ya.ru
-  qwdtt debug                      # show current connection stats
+   qwdtt debug                      # show current connection stats
+   qwdtt debug --proto smtp,ssh     # test only smtp and ssh protocols
+   qwdtt debug --proto http2,http3  # test only HTTP/2 and HTTP/3 protocols
+   qwdtt debug --target example.com:443 --proto tcp,tls,http1,http2   # test protocols to target
+   qwdtt debug --target example.com:22 --proto ssh --timeout 3        # test ssh with 3s timeout
   qwdtt discon                     # disconnect active profile
   qwdtt discon myserver            # disconnect specific profile
    qwdtt discon wlrus-n2u2          # with autoswitch: switch to next profile

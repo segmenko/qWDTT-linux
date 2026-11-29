@@ -3,13 +3,18 @@ package main
 import (
 	"archive/zip"
 	"bufio"
+	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"log"
+	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +24,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bogdanfinn/quic-go-utls/http3"
+	quic "github.com/bogdanfinn/quic-go-utls"
+	fhttp "github.com/bogdanfinn/fhttp"
+	utls "github.com/bogdanfinn/utls"
 	"github.com/mdp/qrterminal"
 	"golang.org/x/net/idna"
 	"qwdtt/internal/core"
@@ -2243,8 +2252,28 @@ func printBlackList(d *ProfileDetails, profile string) {
 }
 
 func debugCmd() {
-	fmt.Printf("=== DEBUG INFO ===\n\n")
+	fs := flag.NewFlagSet("debug", flag.ExitOnError)
+	proto := fs.String("proto", "", "Comma-separated protocols to test: tcp,tls,ws,http1,http2,http3,smtp,ssh")
+	target := fs.String("target", "", "host:port to test protocols against (default port 443; comma or space separated for multiple targets)")
+	timeout := fs.Int("timeout", 2, "dial/handshake timeout in seconds")
 
+	// If --target is given without a value, default to harizma.ai:443
+	rawArgs := os.Args[2:]
+	for i, a := range rawArgs {
+		if a == "--target" || a == "-target" {
+			if i+1 >= len(rawArgs) || strings.HasPrefix(rawArgs[i+1], "-") {
+				rawArgs = append(rawArgs[:i+1], append([]string{"harizma.ai:443"}, rawArgs[i+1:]...)...)
+				break
+			}
+		}
+	}
+	flagArgs, _ := splitFlagsAndArgs(fs, rawArgs)
+	fs.Parse(flagArgs)
+
+	targets := parseTargets(*target)
+
+	if len(targets) == 0 {
+		fmt.Printf("=== DEBUG INFO ===\n\n")
 	// Show autoswitch status if active. Detect via the live autoswitch PID file
 	// rather than active_profile, which is unreliable in auto-switch/socks mode
 	// (it can be stale or cleared on profile rotation).
@@ -2395,6 +2424,335 @@ func debugCmd() {
 	} else {
 		fmt.Printf("Использование ресурсов (qwdtt):\n  [ERROR] %v\n", err)
 	}
+	}
+
+	// Protocol inspection / test
+	known := []string{"tcp", "tls", "ws", "http1", "http2", "http3", "smtp", "ssh"}
+	selected := make(map[string]bool)
+	protoVal := strings.TrimSpace(*proto)
+	if protoVal == "" {
+		for _, p := range known {
+			selected[p] = true
+		}
+	} else {
+		for _, tok := range strings.Split(protoVal, ",") {
+			p := strings.TrimSpace(strings.ToLower(tok))
+			if p == "" {
+				continue
+			}
+			found := false
+			for _, k := range known {
+				if p == k {
+					found = true
+					break
+				}
+			}
+			if !found {
+				fmt.Printf("[ERROR] unknown protocol %q: must be one of %v\n", p, known)
+				os.Exit(1)
+			}
+			selected[p] = true
+		}
+	}
+
+	if len(targets) > 0 {
+		for i, t := range targets {
+			if i > 0 {
+				fmt.Println()
+			}
+			printProtoTest(selected, t, time.Duration(*timeout)*time.Second)
+		}
+	}
+}
+
+func printProtoTest(selected map[string]bool, target string, timeout time.Duration) {
+	order := []string{"tcp", "tls", "ws", "http1", "http2", "http3", "smtp", "ssh"}
+	testable := map[string]bool{"tcp": true, "tls": true, "ws": true, "http1": true, "http2": true, "http3": true, "smtp": true, "ssh": true}
+	fmt.Printf("=== PROTOCOL TEST ===  Target: %s  Timeout: %v\n", target, timeout)
+	for _, p := range order {
+		if !selected[p] {
+			continue
+		}
+		if !testable[p] {
+			continue
+		}
+		var r protoResult
+		switch p {
+		case "tcp":
+			r = testTCP(target, timeout)
+		case "tls":
+			r = testTLS(target, timeout)
+		case "ws":
+			r = testWS(target, timeout)
+		case "http1":
+			r = testHTTP1(target, timeout)
+		case "http2":
+			r = testHTTP2(target, timeout)
+		case "http3":
+			r = testHTTP3(target, timeout)
+		case "smtp":
+			r = testSMTP(target, timeout)
+		case "ssh":
+			r = testSSH(target, timeout)
+		}
+		switch r.status {
+		case "OK":
+			fmt.Printf("%s  OK  %v\n", p, r.rtt)
+		case "SKIP":
+			fmt.Printf("%s  SKIP  %v\n", p, r.err)
+		default:
+			fmt.Printf("%s  ERROR  %v\n", p, r.err)
+		}
+	}
+}
+
+type protoResult struct {
+	proto  string
+	target string
+	status string // "OK", "ERROR", "SKIP"
+	err    error
+	rtt    time.Duration
+}
+
+func testTCP(target string, timeout time.Duration) protoResult {
+	start := time.Now()
+	d := net.Dialer{Timeout: timeout}
+	conn, err := d.DialContext(context.Background(), "tcp", target)
+	if err != nil {
+		return protoResult{proto: "tcp", target: target, status: "ERROR", err: err}
+	}
+	conn.Close()
+	return protoResult{proto: "tcp", target: target, status: "OK", rtt: time.Since(start)}
+}
+
+func testTLS(target string, timeout time.Duration) protoResult {
+	start := time.Now()
+	d := net.Dialer{Timeout: timeout}
+	conn, err := tls.DialWithDialer(&d, "tcp", target, &tls.Config{})
+	if err != nil {
+		return protoResult{proto: "tls", target: target, status: "ERROR", err: err}
+	}
+	conn.Close()
+	return protoResult{proto: "tls", target: target, status: "OK", rtt: time.Since(start)}
+}
+
+func testWS(target string, timeout time.Duration) protoResult {
+	start := time.Now()
+	d := net.Dialer{Timeout: timeout}
+	conn, err := d.DialContext(context.Background(), "tcp", target)
+	if err != nil {
+		return protoResult{proto: "ws", target: target, status: "ERROR", err: err}
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(timeout))
+	host := target
+	if _, _, err := net.SplitHostPort(target); err == nil {
+		host = target
+	}
+	req := fmt.Sprintf("GET / HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", host)
+	if _, err := conn.Write([]byte(req)); err != nil {
+		return protoResult{proto: "ws", target: target, status: "ERROR", err: err}
+	}
+	buf := make([]byte, 1024)
+	n, err := conn.Read(buf)
+	if err != nil {
+		return protoResult{proto: "ws", target: target, status: "ERROR", err: err}
+	}
+	resp := string(buf[:n])
+	if !strings.Contains(resp, "101") {
+		return protoResult{proto: "ws", target: target, status: "ERROR", err: fmt.Errorf("no 101 response: %q", resp[:min(n, 80)])}
+	}
+	return protoResult{proto: "ws", target: target, status: "OK", rtt: time.Since(start)}
+}
+
+func testHTTP1(target string, timeout time.Duration) protoResult {
+	start := time.Now()
+	scheme := "http"
+	if _, port, err := net.SplitHostPort(target); err == nil && port == "443" {
+		scheme = "https"
+	}
+	tr := &http.Transport{
+		TLSClientConfig: &tls.Config{},
+		DialContext:     (&net.Dialer{Timeout: timeout}).DialContext,
+	}
+	client := &http.Client{Transport: tr, Timeout: timeout}
+	resp, err := client.Get(fmt.Sprintf("%s://%s/", scheme, target))
+	if err != nil {
+		return protoResult{proto: "http1", target: target, status: "ERROR", err: err}
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode >= 400 {
+		return protoResult{proto: "http1", target: target, status: "ERROR", err: fmt.Errorf("HTTP %d", resp.StatusCode)}
+	}
+	return protoResult{proto: "http1", target: target, status: "OK", rtt: time.Since(start)}
+}
+
+func testHTTP2(target string, timeout time.Duration) protoResult {
+	start := time.Now()
+	tlsCfg := &tls.Config{NextProtos: []string{"h2", "http/1.1"}}
+	dialer := &net.Dialer{Timeout: timeout}
+	conn, err := tls.DialWithDialer(dialer, "tcp", target, tlsCfg)
+	if err != nil {
+		return protoResult{proto: "http2", target: target, status: "ERROR", err: err}
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(timeout))
+	state := conn.ConnectionState()
+	if state.NegotiatedProtocol != "h2" {
+		return protoResult{proto: "http2", target: target, status: "ERROR", err: fmt.Errorf("ALPN did not negotiate h2 (got %q)", state.NegotiatedProtocol)}
+	}
+	return protoResult{proto: "http2", target: target, status: "OK", rtt: time.Since(start)}
+}
+
+func testHTTP3(target string, timeout time.Duration) protoResult {
+	start := time.Now()
+
+	host, _, err := net.SplitHostPort(target)
+	if err != nil {
+		return protoResult{proto: "http3", target: target, status: "ERROR", err: err}
+	}
+
+	// Setup utls config for browser-compatible TLS (quic-go-utls uses utls internally)
+	utlsConfig := &utls.Config{
+		ServerName:         host,
+		InsecureSkipVerify: true,
+	}
+
+	// Give QUIC handshake at least 5s (quic-go default) regardless of user timeout.
+	// QUIC combines transport + TLS 1.3 handshake over UDP and is naturally slower
+	// than TCP TLS; a 2s user timeout aborts the handshake before completion.
+	handshakeTimeout := timeout
+	if handshakeTimeout < 5*time.Second {
+		handshakeTimeout = 5 * time.Second
+	}
+
+	transport := &http3.Transport{
+		TLSClientConfig: utlsConfig,
+		QUICConfig:      &quic.Config{HandshakeIdleTimeout: handshakeTimeout},
+	}
+	defer transport.Close()
+
+	// Create fhttp request (http3.Transport uses fhttp types, not net/http)
+	req := &fhttp.Request{
+		Method: "GET",
+		URL: &url.URL{
+			Scheme: "https",
+			Host:   host,
+			Path:   "/",
+		},
+		Header: make(fhttp.Header),
+	}
+	req.Header.Set("User-Agent", "quic-go HTTP/3")
+
+	// Apply per-request timeout via context (Transport respects req.Context()).
+	// Floor at 10s so the QUIC handshake + first response have enough time.
+	reqTimeout := timeout
+	if reqTimeout < 10*time.Second {
+		reqTimeout = 10 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), reqTimeout)
+	defer cancel()
+	req = req.Clone(ctx)
+
+	resp, err := transport.RoundTrip(req)
+	if err != nil {
+		return protoResult{proto: "http3", target: target, status: "ERROR", err: err}
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body)
+
+	if resp.StatusCode >= 400 {
+		return protoResult{proto: "http3", target: target, status: "ERROR", err: fmt.Errorf("HTTP %d", resp.StatusCode)}
+	}
+
+	return protoResult{proto: "http3", target: target, status: "OK", rtt: time.Since(start)}
+}
+
+func testSMTP(target string, timeout time.Duration) protoResult {
+	start := time.Now()
+	d := net.Dialer{Timeout: timeout}
+	conn, err := d.DialContext(context.Background(), "tcp", target)
+	if err != nil {
+		return protoResult{proto: "smtp", target: target, status: "ERROR", err: err}
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(timeout))
+	// Read SMTP banner
+	buf := make([]byte, 1024)
+	n, err := conn.Read(buf)
+	if err != nil {
+		return protoResult{proto: "smtp", target: target, status: "ERROR", err: err}
+	}
+	banner := string(buf[:n])
+	if !strings.HasPrefix(banner, "220") {
+		return protoResult{proto: "smtp", target: target, status: "ERROR", err: fmt.Errorf("no 220 banner: %q", banner[:min(n, 80)])}
+	}
+	// Send EHLO
+	ehlo := "EHLO localhost\r\n"
+	if _, err := conn.Write([]byte(ehlo)); err != nil {
+		return protoResult{proto: "smtp", target: target, status: "ERROR", err: err}
+	}
+	n, err = conn.Read(buf)
+	if err != nil {
+		return protoResult{proto: "smtp", target: target, status: "ERROR", err: err}
+	}
+	resp := string(buf[:n])
+	if !strings.HasPrefix(resp, "250") {
+		return protoResult{proto: "smtp", target: target, status: "ERROR", err: fmt.Errorf("no 250 to EHLO: %q", resp[:min(n, 80)])}
+	}
+	return protoResult{proto: "smtp", target: target, status: "OK", rtt: time.Since(start)}
+}
+
+func testSSH(target string, timeout time.Duration) protoResult {
+	start := time.Now()
+	d := net.Dialer{Timeout: timeout}
+	conn, err := d.DialContext(context.Background(), "tcp", target)
+	if err != nil {
+		return protoResult{proto: "ssh", target: target, status: "ERROR", err: err}
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(timeout))
+	buf := make([]byte, 1024)
+	n, err := conn.Read(buf)
+	if err != nil {
+		return protoResult{proto: "ssh", target: target, status: "ERROR", err: err}
+	}
+	banner := string(buf[:n])
+	if !strings.HasPrefix(banner, "SSH-2.0-") {
+		return protoResult{proto: "ssh", target: target, status: "ERROR", err: fmt.Errorf("no SSH banner: %q", banner[:min(n, 80)])}
+	}
+	return protoResult{proto: "ssh", target: target, status: "OK", rtt: time.Since(start)}
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// parseTargets splits a raw target string on commas and whitespace, trims each
+// entry, and ensures every target has a port (defaulting to 443).
+func parseTargets(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t'
+	})
+	var targets []string
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if _, _, err := net.SplitHostPort(p); err != nil {
+			p = net.JoinHostPort(p, "443")
+		}
+		targets = append(targets, p)
+	}
+	return targets
 }
 
 func hasRawModeProfile(details map[string]*ProfileDetails) bool {
