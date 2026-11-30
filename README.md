@@ -1,7 +1,7 @@
 # qWDTT-linux
 
-[![GitHub release](https://img.shields.io/github/v/release/Gerasti/qWDTT-linux?display_name=tag)](https://github.com/Gerasti/qWDTT-linux/releases)
-[![GitHub stars](https://img.shields.io/github/stars/Gerasti/qWDTT-linux?style=flat)](https://github.com/Gerasti/qWDTT-linux/stargazers)
+[![GitHub release](https://img.shields.io/github/v/release/segmenko/qWDTT-linux?display_name=tag)](https://github.com/segmenko/qWDTT-linux/releases)
+[![GitHub stars](https://img.shields.io/github/stars/segmenko/qWDTT-linux?style=flat)](https://github.com/segmenko/qWDTT-linux/stargazers)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 
 **CLI VPN-клиент для Linux, использующий TURN-серверы VK.** Поддерживает подключения через WireGuard (TUN), Raw TUN и локальный SOCKS5-прокси.
@@ -34,6 +34,9 @@ qWDTT-linux помогает управлять VPN-профилями из те
 
 ## Возможности
 
+<details>
+<summary> show </summary>
+
 ### Подключение и сеть
 
 - **Несколько режимов:** WireGuard через TUN, Raw TUN/TAP и SOCKS5 через gVisor.
@@ -58,6 +61,8 @@ qWDTT-linux помогает управлять VPN-профилями из те
 - Debug-режим для мониторинга состояния соединения.
 - D-Bus-уведомления о подключениях и событиях.
 - Bash- и Fish-autocompletion.
+
+</details>
 
 ## Быстрый старт
 
@@ -86,7 +91,7 @@ qwdtt sub update "My VPN"
 
 **Важно:** обновление подписки заменяет все связанные с ней профили: старые удаляются, затем загружаются актуальные. Используйте только доверенные источники подписок.
 
-Если у вас есть отдельная ссылка `wdtt://`, профиль можно добавить вручную:
+Если у вас есть отдельная ссылка `wdtt://` или 'qwdtt://', профиль можно добавить вручную:
 
 ```bash
 qwdtt add myserver 'wdtt://IP:56000:56001:0:PASS:HASH1,HASH2'
@@ -135,7 +140,7 @@ qwdtt connect -auto-switch
 { config, lib, pkgs, ... }:
 let
 qwdtt = builtins.getFlake "/etc/qWDTT-linux"; # local path after git clone (--impure)
-# or with internet https://github.com/Gerasti/qWDTT-linux
+# or with internet https://github.com/segmenko/qWDTT-linux
 in
 {
   imports =
@@ -231,9 +236,9 @@ uname -m
 ```bash
 # Скачать и распаковать tarball нужной платформы
 # x86_64:
-curl -L https://github.com/Gerasti/qWDTT-linux/releases/download/v1.1.5/qwdtt-linux-amd64.tar.gz | tar xz
+curl -L https://github.com/segmenko/qWDTT-linux/releases/download/v1.1.9/qwdtt-linux-amd64.tar.gz | tar xz
 # arm64:
-# curl -L https://github.com/Gerasti/qWDTT-linux/releases/download/v1.1.5/qwdtt-linux-arm64.tar.gz | tar xz
+# curl -L https://github.com/segmenko/qWDTT-linux/releases/download/v1.1.9/qwdtt-linux-arm64.tar.gz | tar xz
 
 # Перейти в каталог
 cd qwdtt-linux-amd64
@@ -256,9 +261,9 @@ sudo setcap cap_net_admin+eip qwdtt
 
 ```bash
 # x86_64:
-curl -L -o qwdtt https://github.com/Gerasti/qWDTT-linux/releases/download/v1.1.5/qwdtt-amd64
+curl -L -o qwdtt https://github.com/segmenko/qWDTT-linux/releases/download/v1.1.9/qwdtt-amd64
 # arm64:
-# curl -L -o qwdtt https://github.com/Gerasti/qWDTT-linux/releases/download/v1.1.5/qwdtt-arm64
+# curl -L -o qwdtt https://github.com/segmenko/qWDTT-linux/releases/download/v1.1.9/qwdtt-arm64
 
 chmod +x qwdtt
 sudo mv qwdtt /usr/local/bin/
@@ -292,7 +297,7 @@ sudo tar -C /usr/local -xzf go1.26.0.linux-*.tar.gz
 export PATH=$PATH:/usr/local/go/bin
 
 ### Собрать из исходников
-git clone https://github.com/Gerasti/qWDTT-linux
+git clone https://github.com/segmenko/qWDTT-linux
 cd qWDTT-linux
 
 # Для x86_64:

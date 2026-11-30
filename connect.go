@@ -50,11 +50,16 @@ func isKernelInterfaceActive() bool {
 
 // isSocksPortInUse checks if the given SOCKS port is already in use.
 func isSocksPortInUse(port int) bool {
-	conn, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
-	if err != nil {
-		return true
+	for _, addr := range []string{
+		fmt.Sprintf("127.0.0.1:%d", port),
+		fmt.Sprintf("[::1]:%d", port),
+	} {
+		conn, err := net.Listen("tcp", addr)
+		if err != nil {
+			return true
+		}
+		conn.Close()
 	}
-	conn.Close()
 	return false
 }
 
@@ -913,23 +918,24 @@ func tryConnectProfile(
 					rawConfigured = true
 					log.Printf("[*] Raw конфиг получен: %s", ev.Data)
 
-					if gateway := defaultGateway(); gateway != nil {
-						applyTurnIPsBypass(c.GetTurnIPs(), gateway)
-					} else {
-						log.Printf("[WARNING] Не найден default gateway, маршруты к TURN не настроены")
-					}
+				gw4, gw6 := defaultGateways()
+				if gw4 != nil || gw6 != nil {
+					applyTurnIPsBypass(c.GetTurnIPs(), gw4, gw6)
+				} else {
+					log.Printf("[WARNING] Не найден default gateway, маршруты к TURN не настроены")
+				}
 
-					// Sync bypass domains of already-running socks profiles too,
-					// so their direct (Router-selected) traffic isn't captured by
-					// our 0.0.0.0/1 raw routes. Unconditional for kernel (raw)
-					// profiles — even without own -bl, foreign socks domains must
-					// be routed direct via kernel host-routes.
-					foreignDomains := fetchActiveSocksBypassDomains(daemonProfileName)
-					ownDomains := []string(nil)
-					if splitCfg != nil {
-						ownDomains = splitCfg.domains
-					}
-					addKernelBypassRoutes(mergeBypassDomains(ownDomains, foreignDomains)) // routes tracked in splitRoutes internally
+				// Sync bypass domains of already-running socks profiles too,
+				// so their direct (Router-selected) traffic isn't captured by
+				// our 0.0.0.0/1 raw routes. Unconditional for kernel (raw)
+				// profiles — even without own -bl, foreign socks domains must
+				// be routed direct via kernel host-routes.
+				foreignDomains := fetchActiveSocksBypassDomains(daemonProfileName)
+				ownDomains := []string(nil)
+				if splitCfg != nil {
+					ownDomains = splitCfg.domains
+				}
+				addKernelBypassRoutes(mergeBypassDomains(ownDomains, foreignDomains), gw4, gw6) // routes tracked in splitRoutes internally
 
 					log.Println("[*] Проверка работоспособности туннеля...")
 					time.Sleep(2 * time.Second)
@@ -973,7 +979,7 @@ func tryConnectProfile(
 						var bypassIPs []string
 						if splitCfg != nil && len(splitCfg.domains) > 0 {
 							bypassDomains = splitCfg.domains
-							bypassIPs, _ = resolveDomainIPs(splitCfg.domains)
+							bypassIPs, _, _ = resolveDomainIPs(splitCfg.domains)
 						}
 						wr = core.NewWireproxyRunner(socksPort, socksUser, socksPass, cfg.SocksBindAddr, bypassDomains, bypassIPs)
 						if err := wr.Start(context.Background(), ev.Data); err != nil {
@@ -1001,7 +1007,8 @@ func tryConnectProfile(
 							// 128.0.0.0/1 routes.
 							var kernelRoutes []string
 							if isKernelInterfaceActive() || rawIfaceActive() {
-								kernelRoutes = addKernelBypassRoutes(splitCfg.domains)
+								gw4, gw6 := defaultGateways()
+								kernelRoutes = addKernelBypassRoutes(splitCfg.domains, gw4, gw6)
 							}
 							_ = writeSplitCfg(profileName, splitCfg.rawBl, splitCfg.rawFile, splitCfg.domains, kernelRoutes)
 						}
@@ -1051,7 +1058,8 @@ func tryConnectProfile(
 						// foreign-domain routes. Add them now — host routes via
 						// default gateway, more specific than /1 routes.
 						if splitCfg == nil && len(foreignDomains) > 0 {
-							addKernelBypassRoutes(foreignDomains)
+							gw4, gw6 := defaultGateways()
+							addKernelBypassRoutes(foreignDomains, gw4, gw6)
 						}
 						log.Println("[OK] WireGuard интерфейс настроен и активен")
 

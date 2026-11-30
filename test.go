@@ -419,10 +419,11 @@ func testProfile(name string, timeout time.Duration, mode string, socksPort int,
 				}
 				if cfg.Mode == "raw" && ev.Name == "raw_conf" && !connectPassed {
 					rawApplied = true
-					if gateway := defaultGateway(); gateway != nil {
-						turnIPs := c.GetTurnIPs()
-						applyTurnIPsBypass(turnIPs, gateway)
-					}
+				gw4, gw6 := defaultGateways()
+				if gw4 != nil || gw6 != nil {
+					turnIPs := c.GetTurnIPs()
+					applyTurnIPsBypass(turnIPs, gw4, gw6)
+				}
 					warmup := 2 * time.Second
 					if transport == "tcp" {
 						warmup = 3 * time.Second
@@ -634,10 +635,11 @@ func testProfileFromLink(link WdttLink, timeout time.Duration, mode string, sock
 				}
 				if cfg.Mode == "raw" && ev.Name == "raw_conf" && !connectPassed {
 					rawApplied = true
-					if gateway := defaultGateway(); gateway != nil {
-						turnIPs := c.GetTurnIPs()
-						applyTurnIPsBypass(turnIPs, gateway)
-					}
+				gw4, gw6 := defaultGateways()
+				if gw4 != nil || gw6 != nil {
+					turnIPs := c.GetTurnIPs()
+					applyTurnIPsBypass(turnIPs, gw4, gw6)
+				}
 					warmup := 2 * time.Second
 					if transport == "tcp" {
 						warmup = 3 * time.Second

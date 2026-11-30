@@ -26,10 +26,21 @@ func patchWGConfig(raw string, mtu int) string {
 		if strings.HasPrefix(trimmed, "AllowedIPs") {
 			if val := strings.SplitN(trimmed, "=", 2); len(val) == 2 {
 				ips := strings.TrimSpace(val[1])
-				if ips == "0.0.0.0/0" || ips == "0.0.0.0/0, ::/0" || ips == "0.0.0.0/0,::/0" {
-					out = append(out, "AllowedIPs = 0.0.0.0/1, 128.0.0.0/1")
-					continue
+				parts := strings.Split(ips, ",")
+				var replaced []string
+				for _, p := range parts {
+					p = strings.TrimSpace(p)
+					switch p {
+					case "0.0.0.0/0":
+						replaced = append(replaced, "0.0.0.0/1", "128.0.0.0/1")
+					case "::/0":
+						replaced = append(replaced, "::/1", "8000::/1")
+					default:
+						replaced = append(replaced, p)
+					}
 				}
+				out = append(out, "AllowedIPs = "+strings.Join(replaced, ", "))
+				continue
 			}
 		}
 		if trimmed == "[Interface]" {
