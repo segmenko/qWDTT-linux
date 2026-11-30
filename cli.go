@@ -6,7 +6,7 @@ import (
 	"sort"
 )
 
-const version = "1.1.8"
+const version = "1.1.9"
 
 func printUsage() {
 	fmt.Printf(`qWDTT-linux v%s - VPN client via VK TURN servers

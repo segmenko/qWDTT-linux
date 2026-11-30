@@ -39,5 +39,8 @@ func parseRouteDst(s string) (*net.IPNet, bool) {
 	if ip == nil {
 		return nil, false
 	}
-	return &net.IPNet{IP: ip, Mask: net.CIDRMask(32, 32)}, true
+	if ip.To4() != nil {
+		return &net.IPNet{IP: ip, Mask: net.CIDRMask(32, 32)}, true
+	}
+	return &net.IPNet{IP: ip, Mask: net.CIDRMask(128, 128)}, true
 }

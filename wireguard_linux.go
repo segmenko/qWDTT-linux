@@ -42,6 +42,7 @@ type splitCacheEntry struct {
 	Key     string   `json:"key"`
 	Domains []string `json:"domains"`
 	IPv4s   []string `json:"ipv4s"`
+	IPv6s   []string `json:"ipv6s"`
 	Expires int64    `json:"expires"` // unix-секунды
 }
 
@@ -85,19 +86,20 @@ func saveSplitCache(entry splitCacheEntry) {
 	_ = os.WriteFile(splitCachePath(), data, 0o600)
 }
 
-// resolveDomainIPs резолвит домены в IPv4 через системный резолвер (НЕ через
-// DoH), используя in-memory + file кеш. Возвращает список уникальных IP.
-func resolveDomainIPs(domains []string) ([]string, error) {
+// resolveDomainIPs резолвит домены в IPv4 и IPv6 через системный резолвер (НЕ через
+// DoH), используя in-memory + file кеш. Возвращает списки уникальных IPv4 и IPv6.
+func resolveDomainIPs(domains []string) ([]string, []string, error) {
 	if len(domains) == 0 {
-		return nil, fmt.Errorf("no domains provided")
+		return nil, nil, fmt.Errorf("no domains provided")
 	}
 	key := cacheKey(domains)
 
 	splitCacheMu.Lock()
-	if splitCacheInMemory.Key == key && time.Now().Unix() < splitCacheInMemory.Expires && len(splitCacheInMemory.IPv4s) > 0 {
-		ips := splitCacheInMemory.IPv4s
+	if splitCacheInMemory.Key == key && time.Now().Unix() < splitCacheInMemory.Expires && (len(splitCacheInMemory.IPv4s) > 0 || len(splitCacheInMemory.IPv6s) > 0) {
+		ipv4s := splitCacheInMemory.IPv4s
+		ipv6s := splitCacheInMemory.IPv6s
 		splitCacheMu.Unlock()
-		return ips, nil
+		return ipv4s, ipv6s, nil
 	}
 	splitCacheMu.Unlock()
 
@@ -105,19 +107,25 @@ func resolveDomainIPs(domains []string) ([]string, error) {
 		splitCacheMu.Lock()
 		splitCacheInMemory = entry
 		splitCacheMu.Unlock()
-		return entry.IPv4s, nil
+		return entry.IPv4s, entry.IPv6s, nil
 	}
 
 	resolver := &net.Resolver{PreferGo: true}
 	seen := make(map[string]struct{})
-	var ips []string
+	var ipv4s, ipv6s []string
 	for _, d := range domains {
 		if ip := net.ParseIP(d); ip != nil {
 			if ip4 := ip.To4(); ip4 != nil {
 				s := ip4.String()
 				if _, ok := seen[s]; !ok {
 					seen[s] = struct{}{}
-					ips = append(ips, s)
+					ipv4s = append(ipv4s, s)
+				}
+			} else {
+				s := ip.String()
+				if _, ok := seen[s]; !ok {
+					seen[s] = struct{}{}
+					ipv6s = append(ipv6s, s)
 				}
 			}
 			continue
@@ -125,7 +133,11 @@ func resolveDomainIPs(domains []string) ([]string, error) {
 		if _, _, err := net.ParseCIDR(d); err == nil {
 			if _, ok := seen[d]; !ok {
 				seen[d] = struct{}{}
-				ips = append(ips, d)
+				if net.ParseIP(d).To4() != nil {
+					ipv4s = append(ipv4s, d)
+				} else {
+					ipv6s = append(ipv6s, d)
+				}
 			}
 			continue
 		}
@@ -134,37 +146,47 @@ func resolveDomainIPs(domains []string) ([]string, error) {
 			continue
 		}
 		for _, addr := range addrs {
-			if ip := addr.IP.To4(); ip != nil {
-				s := ip.String()
+			if ip4 := addr.IP.To4(); ip4 != nil {
+				s := ip4.String()
 				if _, ok := seen[s]; !ok {
 					seen[s] = struct{}{}
-					ips = append(ips, s)
+					ipv4s = append(ipv4s, s)
+				}
+			} else {
+				s := addr.IP.String()
+				if _, ok := seen[s]; !ok {
+					seen[s] = struct{}{}
+					ipv6s = append(ipv6s, s)
 				}
 			}
 		}
 	}
-	if len(ips) == 0 {
-		return nil, fmt.Errorf("no IPs resolved for domains: %s", strings.Join(domains, ", "))
+	if len(ipv4s) == 0 && len(ipv6s) == 0 {
+		return nil, nil, fmt.Errorf("no IPs resolved for domains: %s", strings.Join(domains, ", "))
 	}
 
 	entry := splitCacheEntry{
 		Key:     key,
 		Domains: domains,
-		IPv4s:   ips,
+		IPv4s:   ipv4s,
+		IPv6s:   ipv6s,
 		Expires: time.Now().Add(splitCacheTTL).Unix(),
 	}
 	splitCacheMu.Lock()
 	splitCacheInMemory = entry
 	splitCacheMu.Unlock()
 	saveSplitCache(entry)
-	return ips, nil
+	return ipv4s, ipv6s, nil
 }
 
 func toCIDRRoute(ip string) string {
 	if strings.Contains(ip, "/") {
 		return ip
 	}
-	return ip + "/32"
+	if net.ParseIP(ip).To4() != nil {
+		return ip + "/32"
+	}
+	return ip + "/128"
 }
 
 func parseWGConfig(conf string) (addr, mtu string, cfg wgtypes.Config, err error) {
@@ -381,22 +403,26 @@ func applyWGConfig(config string, turnIPs []string, splitCfg *splitTunnelConfig)
 		}
 	}
 
-	// Discover the default gateway (replaces `ip route | grep default | awk '{print $3}'`).
-	gateway := defaultGateway()
+	// Discover the default gateways (replaces `ip route | grep default | awk '{print $3}'`).
+	gw4, gw6 := defaultGateways()
 
-	if gateway != nil {
-		applyTurnIPsBypass(turnIPs, gateway)
+	if gw4 != nil || gw6 != nil {
+		applyTurnIPsBypass(turnIPs, gw4, gw6)
 
 		// Blacklist: более специфичные маршруты через прямой шлюз (обход туннеля).
 		// Bypass-домены уже запущенных socks-профилей добавляются в connect.go
 		// перед вызовом applyWGConfig (см. mergeBypassDomains + fetchActiveSocksBypassDomains),
-		// чтобы direct-трафик socks не capture-ился нашим wg-qwdtt 0.0.0.0/1.
-		addKernelBypassRoutes(splitCfgDomains) // routes tracked in splitRoutes
+		// чтобы direct-трафик socks не capture-ился нашим wg-qwdtt 0.0.0.0/1 и ::/1, 8000::/1.
+		addKernelBypassRoutes(splitCfgDomains, gw4, gw6) // routes tracked in splitRoutes
 	}
 
-	// Полный туннель
-	for _, cidr := range []string{"0.0.0.0/1", "128.0.0.0/1"} {
-		if e := netlink.RouteAdd(&netlink.Route{LinkIndex: link.Attrs().Index, Dst: cidrNet(cidr)}); e != nil {
+	// Полный туннель: IPv4 /1 + IPv6 /1
+	for _, cidr := range []string{"0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"} {
+		_, dst, perr := net.ParseCIDR(cidr)
+		if perr != nil {
+			continue
+		}
+		if e := netlink.RouteAdd(&netlink.Route{LinkIndex: link.Attrs().Index, Dst: dst}); e != nil {
 			fmt.Printf("Warning: failed to add route %s: %v\n", cidr, e)
 		}
 	}
@@ -423,7 +449,7 @@ func teardownTunnelRoutes() {
 		_ = netlink.RouteDel(&netlink.Route{Dst: cidrNet(toCIDRRoute(ip))})
 	}
 	routedTurnIPs = nil
-	for _, cidr := range []string{"0.0.0.0/1", "128.0.0.0/1"} {
+	for _, cidr := range []string{"0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"} {
 		_, dst, _ := net.ParseCIDR(cidr)
 		_ = netlink.RouteDel(&netlink.Route{Dst: dst})
 	}
@@ -493,7 +519,7 @@ func reloadSplitRoutes(mode, blRaw, daemonProfile, newFile string) (string, erro
 		}
 		// Resolve domains for both wireproxy IP-exact-match AND potential
 		// kernel-level bypass routes (when wg-qwdtt is also active).
-		bypassIPs, _ := resolveDomainIPs(domains) // per-domain resolution errors are non-fatal
+		bypassIPs, _, _ := resolveDomainIPs(domains) // per-domain resolution errors are non-fatal
 		wr.SetBypass(domains, bypassIPs)
 
 		// When the kernel WireGuard interface (wg-qwdtt) is active — e.g. a tun
@@ -506,7 +532,8 @@ func reloadSplitRoutes(mode, blRaw, daemonProfile, newFile string) (string, erro
 		var kernelRoutes []string
 		if isKernelInterfaceActive() || rawIfaceActive() {
 			clearKernelBypassRoutes()
-			kernelRoutes = addKernelBypassRoutes(domains)
+			gw4, gw6 := defaultGateways()
+			kernelRoutes = addKernelBypassRoutes(domains, gw4, gw6)
 		}
 		_ = writeSplitCfg(profile, blRaw, newFile, domains, kernelRoutes)
 		return fmt.Sprintf("socks: bypass list updated (%d domains)", len(domains)), nil
@@ -514,7 +541,8 @@ func reloadSplitRoutes(mode, blRaw, daemonProfile, newFile string) (string, erro
 	case "tun", "raw":
 		// Clear previously tracked routes, then add fresh ones via the shared helper.
 		clearKernelBypassRoutes()
-		routes := addKernelBypassRoutes(domains)
+		gw4, gw6 := defaultGateways()
+		routes := addKernelBypassRoutes(domains, gw4, gw6)
 		_ = writeSplitCfg(profile, blRaw, newFile, domains, routes)
 		return fmt.Sprintf("%s: bypass routes updated (%d domains, %d routes)", mode, len(domains), len(routes)), nil
 
@@ -532,14 +560,27 @@ func routeViaGateway(cidr string, gateway net.IP) error {
 	return netlink.RouteReplace(&netlink.Route{Dst: cidrNet(cidr), Gw: gateway})
 }
 
-func applyTurnIPsBypass(turnIPs []string, gateway net.IP) {
+func applyTurnIPsBypass(turnIPs []string, gw4, gw6 net.IP) {
 	routedTurnIPs = nil
 	for _, turnIP := range turnIPs {
 		if turnIP == "" {
 			continue
 		}
+		ip := net.ParseIP(turnIP)
+		if ip == nil {
+			continue
+		}
 		cidr := toCIDRRoute(turnIP)
-		if e := routeViaGateway(cidr, gateway); e != nil {
+		var gw net.IP
+		if ip.To4() != nil {
+			gw = gw4
+		} else {
+			gw = gw6
+		}
+		if gw == nil {
+			continue
+		}
+		if e := routeViaGateway(cidr, gw); e != nil {
 			fmt.Printf("Info: route for %s: %v\n", turnIP, e)
 		} else {
 			routedTurnIPs = append(routedTurnIPs, cidr)
@@ -559,40 +600,67 @@ func defaultGateway() net.IP {
 	return nil
 }
 
-// addKernelBypassRoutes resolves the given domains to IPs and adds kernel-level
-// bypass routes (via the default gateway) so that traffic to those addresses
-// bypasses any active WireGuard tunnel (wg-qwdtt). Used by tun, raw, and socks
-// modes whenever a kernel WireGuard interface may also be present.
+// defaultGateways возвращает IPv4 и IPv6 шлюзы по умолчанию. Каждый может быть
+// nil, если маршрута того семейства нет.
+func defaultGateways() (ipv4, ipv6 net.IP) {
+	if routes, e := netlink.RouteList(nil, netlink.FAMILY_ALL); e == nil {
+		for _, r := range routes {
+			if isDefaultRoute(&r) && r.Gw != nil {
+				if r.Gw.To4() != nil && ipv4 == nil {
+					ipv4 = r.Gw
+				} else if r.Gw.To4() == nil && ipv6 == nil {
+					ipv6 = r.Gw
+				}
+			}
+		}
+	}
+	return
+}
+
+// addKernelBypassRoutes resolves the given domains to IPv4/IPv6 and adds
+// kernel-level bypass routes (via the matching family default gateway) so that
+// traffic to those addresses bypasses any active WireGuard tunnel (wg-qwdtt).
+// Used by tun, raw, and socks modes whenever a kernel WireGuard interface may
+// also be present.
 // Returns the list of successfully added route CIDRs.
-func addKernelBypassRoutes(domains []string) []string {
+func addKernelBypassRoutes(domains []string, gw4, gw6 net.IP) []string {
 	if len(domains) == 0 {
 		return nil
 	}
 
-	ips, err := resolveDomainIPs(domains)
+	ipv4s, ipv6s, err := resolveDomainIPs(domains)
 	if err != nil {
 		fmt.Printf("[WARNING] Не удалось резолвить домены для обхода: %v\n", err)
 		return nil
 	}
-	if len(ips) == 0 {
+	if len(ipv4s) == 0 && len(ipv6s) == 0 {
 		return nil
 	}
 
-	gateway := defaultGateway()
-	if gateway == nil {
-		fmt.Println("[WARNING] default gateway не найден, kernel-обход невозможен")
-		return nil
-	}
-
-	fmt.Printf("[*] Split tunnel (blacklist): %d IP напрямую\n", len(ips))
+	fmt.Printf("[*] Split tunnel (blacklist): %d IPv4, %d IPv6 напрямую\n", len(ipv4s), len(ipv6s))
 
 	splitRoutesMu.Lock()
 	defer splitRoutesMu.Unlock()
 
 	var routes []string
-	for _, ip := range ips {
+	for _, ip := range ipv4s {
+		if gw4 == nil {
+			continue
+		}
 		cidr := toCIDRRoute(ip)
-		if e := routeViaGateway(cidr, gateway); e != nil {
+		if e := routeViaGateway(cidr, gw4); e != nil {
+			fmt.Printf("Warning: не удалось добавить bypass-маршрут %s: %v\n", cidr, e)
+			continue
+		}
+		splitRoutes = append(splitRoutes, cidr)
+		routes = append(routes, cidr)
+	}
+	for _, ip := range ipv6s {
+		if gw6 == nil {
+			continue
+		}
+		cidr := toCIDRRoute(ip)
+		if e := routeViaGateway(cidr, gw6); e != nil {
 			fmt.Printf("Warning: не удалось добавить bypass-маршрут %s: %v\n", cidr, e)
 			continue
 		}
