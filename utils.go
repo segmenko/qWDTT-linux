@@ -136,33 +136,71 @@ type ProcessUsage struct {
 }
 
 // getProcessUsageByPID returns resource usage for a specific PID.
+// Reads from /proc/<pid>/stat directly instead of relying on `ps`,
+// which may not be available or may have different output format
+// on some systems (e.g. NixOS).
 func getProcessUsageByPID(pid int) (*ProcessUsage, error) {
-	pidStr := strconv.Itoa(pid)
-	cmd := exec.Command("ps", "-p", pidStr, "-o", "%cpu,rss", "--no-headers")
-	output, err := cmd.Output()
+	statData, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
 		return nil, fmt.Errorf("process not found: %w", err)
 	}
 
-	fields := strings.Fields(string(output))
-	if len(fields) < 2 {
-		return nil, fmt.Errorf("cannot parse ps output for pid %d", pid)
+	str := string(statData)
+	// The comm field (field 2) can contain spaces and is enclosed in
+	// parentheses. Find the last ')' and parse everything after it.
+	closeParen := strings.LastIndex(str, ")")
+	if closeParen < 0 {
+		return nil, fmt.Errorf("cannot parse /proc/%d/stat", pid)
+	}
+	rest := strings.TrimSpace(str[closeParen+2:])
+	fields := strings.Fields(rest)
+
+	// Fields after comm):
+	// rest[0]=state, 1=ppid, 2=pgrp, 3=session, 4=tty_nr, 5=tpgid,
+	// 6=flags, 7=minflt, 8=cminflt, 9=majflt, 10=cmajflt,
+	// 11=utime, 12=stime, 13=cutime, 14=cstime, 15=priority, 16=nice,
+	// 17=num_threads, ... 23=rss
+	if len(fields) < 24 {
+		return nil, fmt.Errorf("cannot parse /proc/%d/stat", pid)
 	}
 
-	cpuStr := strings.Replace(fields[0], ",", ".", -1)
-	cpu, err := strconv.ParseFloat(cpuStr, 64)
+	utime, err := strconv.ParseInt(fields[11], 10, 64)
 	if err != nil {
-		return nil, fmt.Errorf("cannot parse CPU for pid %d: %w", pid, err)
+		return nil, fmt.Errorf("cannot parse utime for pid %d: %w", pid, err)
+	}
+	stime, err := strconv.ParseInt(fields[12], 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("cannot parse stime for pid %d: %w", pid, err)
+	}
+	rssPages, err := strconv.ParseInt(fields[23], 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("cannot parse rss for pid %d: %w", pid, err)
 	}
 
-	rss, err := strconv.ParseInt(fields[1], 10, 64)
-	if err != nil {
-		return nil, fmt.Errorf("cannot parse memory for pid %d: %w", pid, err)
+	// Rough CPU percentage: total CPU time / process uptime
+	clkTck := int64(100)
+	totalSeconds := float64(utime+stime) / float64(clkTck)
+
+	cpuPct := 0.0
+	if len(fields) > 21 {
+		starttime, err := strconv.ParseInt(fields[21], 10, 64) // field 22 = starttime
+		if err == nil && starttime > 0 {
+			uptimeData, _ := os.ReadFile("/proc/uptime")
+			var uptimeSeconds float64
+			if len(uptimeData) > 0 {
+				fmt.Sscanf(string(uptimeData), "%f", &uptimeSeconds)
+			}
+			startSeconds := float64(starttime) / float64(clkTck)
+			procUptime := uptimeSeconds - startSeconds
+			if procUptime > 0 {
+				cpuPct = totalSeconds / procUptime * 100
+			}
+		}
 	}
 
 	usage := &ProcessUsage{
-		CPU:    cpu,
-		Memory: rss * 1024,
+		CPU:    cpuPct,
+		Memory: rssPages * 4096, // page size
 	}
 
 	// Read thread count from /proc/<pid>/status

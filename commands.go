@@ -2251,9 +2251,32 @@ func printBlackList(d *ProfileDetails, profile string) {
 	}
 }
 
+// protoFlag implements flag.Value so that --proto can be used without an
+// argument (meaning all protocols) or with --proto=tls1.3 style syntax.
+type protoFlag string
+
+func (f *protoFlag) Set(s string) error {
+	// When used as a bool flag (--proto without value), flag package passes "true".
+	if s == "true" || s == "" {
+		*f = protoFlag("") // empty = all protocols
+	} else {
+		*f = protoFlag(s)
+	}
+	return nil
+}
+
+func (f *protoFlag) String() string {
+	return string(*f)
+}
+
+func (f *protoFlag) IsBoolFlag() bool {
+	return true
+}
+
 func debugCmd() {
 	fs := flag.NewFlagSet("debug", flag.ExitOnError)
-	proto := fs.String("proto", "", "Comma-separated protocols to test: tcp,tls,ws,http1,http2,http3,smtp,ssh")
+	var p protoFlag
+	fs.Var(&p, "proto", "Comma-separated protocols to test: tls1.0,tls1.1,tls1.2,tls1.3,http1,http2,http3 (default: all)")
 	target := fs.String("target", "", "host:port to test protocols against (default port 443; comma or space separated for multiple targets)")
 	timeout := fs.Int("timeout", 2, "dial/handshake timeout in seconds")
 
@@ -2427,9 +2450,9 @@ func debugCmd() {
 	}
 
 	// Protocol inspection / test
-	known := []string{"tcp", "tls", "ws", "http1", "http2", "http3", "smtp", "ssh"}
+	known := []string{"http1", "http2", "http3", "tls1.0", "tls1.1", "tls1.2", "tls1.3"}
 	selected := make(map[string]bool)
-	protoVal := strings.TrimSpace(*proto)
+	protoVal := string(p)
 	if protoVal == "" {
 		for _, p := range known {
 			selected[p] = true
@@ -2466,8 +2489,8 @@ func debugCmd() {
 }
 
 func printProtoTest(selected map[string]bool, target string, timeout time.Duration) {
-	order := []string{"tcp", "tls", "ws", "http1", "http2", "http3", "smtp", "ssh"}
-	testable := map[string]bool{"tcp": true, "tls": true, "ws": true, "http1": true, "http2": true, "http3": true, "smtp": true, "ssh": true}
+	order := []string{"http1", "http2", "http3", "tls1.0", "tls1.1", "tls1.2", "tls1.3"}
+	testable := map[string]bool{"http1": true, "http2": true, "http3": true, "tls1.0": true, "tls1.1": true, "tls1.2": true, "tls1.3": true}
 	fmt.Printf("=== PROTOCOL TEST ===  Target: %s  Timeout: %v\n", target, timeout)
 	for _, p := range order {
 		if !selected[p] {
@@ -2478,22 +2501,20 @@ func printProtoTest(selected map[string]bool, target string, timeout time.Durati
 		}
 		var r protoResult
 		switch p {
-		case "tcp":
-			r = testTCP(target, timeout)
-		case "tls":
-			r = testTLS(target, timeout)
-		case "ws":
-			r = testWS(target, timeout)
 		case "http1":
 			r = testHTTP1(target, timeout)
 		case "http2":
 			r = testHTTP2(target, timeout)
 		case "http3":
 			r = testHTTP3(target, timeout)
-		case "smtp":
-			r = testSMTP(target, timeout)
-		case "ssh":
-			r = testSSH(target, timeout)
+		case "tls1.0":
+			r = testTLSVersion(target, timeout, tls.VersionTLS10, "tls1.0")
+		case "tls1.1":
+			r = testTLSVersion(target, timeout, tls.VersionTLS11, "tls1.1")
+		case "tls1.2":
+			r = testTLSVersion(target, timeout, tls.VersionTLS12, "tls1.2")
+		case "tls1.3":
+			r = testTLSVersion(target, timeout, tls.VersionTLS13, "tls1.3")
 		}
 		switch r.status {
 		case "OK":
@@ -2514,55 +2535,20 @@ type protoResult struct {
 	rtt    time.Duration
 }
 
-func testTCP(target string, timeout time.Duration) protoResult {
+func testTLSVersion(target string, timeout time.Duration, version uint16, name string) protoResult {
 	start := time.Now()
 	d := net.Dialer{Timeout: timeout}
-	conn, err := d.DialContext(context.Background(), "tcp", target)
+	tlsCfg := &tls.Config{
+		MinVersion:         version,
+		MaxVersion:         version,
+		InsecureSkipVerify: true,
+	}
+	conn, err := tls.DialWithDialer(&d, "tcp", target, tlsCfg)
 	if err != nil {
-		return protoResult{proto: "tcp", target: target, status: "ERROR", err: err}
+		return protoResult{proto: name, target: target, status: "ERROR", err: err}
 	}
 	conn.Close()
-	return protoResult{proto: "tcp", target: target, status: "OK", rtt: time.Since(start)}
-}
-
-func testTLS(target string, timeout time.Duration) protoResult {
-	start := time.Now()
-	d := net.Dialer{Timeout: timeout}
-	conn, err := tls.DialWithDialer(&d, "tcp", target, &tls.Config{})
-	if err != nil {
-		return protoResult{proto: "tls", target: target, status: "ERROR", err: err}
-	}
-	conn.Close()
-	return protoResult{proto: "tls", target: target, status: "OK", rtt: time.Since(start)}
-}
-
-func testWS(target string, timeout time.Duration) protoResult {
-	start := time.Now()
-	d := net.Dialer{Timeout: timeout}
-	conn, err := d.DialContext(context.Background(), "tcp", target)
-	if err != nil {
-		return protoResult{proto: "ws", target: target, status: "ERROR", err: err}
-	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(timeout))
-	host := target
-	if _, _, err := net.SplitHostPort(target); err == nil {
-		host = target
-	}
-	req := fmt.Sprintf("GET / HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", host)
-	if _, err := conn.Write([]byte(req)); err != nil {
-		return protoResult{proto: "ws", target: target, status: "ERROR", err: err}
-	}
-	buf := make([]byte, 1024)
-	n, err := conn.Read(buf)
-	if err != nil {
-		return protoResult{proto: "ws", target: target, status: "ERROR", err: err}
-	}
-	resp := string(buf[:n])
-	if !strings.Contains(resp, "101") {
-		return protoResult{proto: "ws", target: target, status: "ERROR", err: fmt.Errorf("no 101 response: %q", resp[:min(n, 80)])}
-	}
-	return protoResult{proto: "ws", target: target, status: "OK", rtt: time.Since(start)}
+	return protoResult{proto: name, target: target, status: "OK", rtt: time.Since(start)}
 }
 
 func testHTTP1(target string, timeout time.Duration) protoResult {
@@ -2667,62 +2653,6 @@ func testHTTP3(target string, timeout time.Duration) protoResult {
 	}
 
 	return protoResult{proto: "http3", target: target, status: "OK", rtt: time.Since(start)}
-}
-
-func testSMTP(target string, timeout time.Duration) protoResult {
-	start := time.Now()
-	d := net.Dialer{Timeout: timeout}
-	conn, err := d.DialContext(context.Background(), "tcp", target)
-	if err != nil {
-		return protoResult{proto: "smtp", target: target, status: "ERROR", err: err}
-	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(timeout))
-	// Read SMTP banner
-	buf := make([]byte, 1024)
-	n, err := conn.Read(buf)
-	if err != nil {
-		return protoResult{proto: "smtp", target: target, status: "ERROR", err: err}
-	}
-	banner := string(buf[:n])
-	if !strings.HasPrefix(banner, "220") {
-		return protoResult{proto: "smtp", target: target, status: "ERROR", err: fmt.Errorf("no 220 banner: %q", banner[:min(n, 80)])}
-	}
-	// Send EHLO
-	ehlo := "EHLO localhost\r\n"
-	if _, err := conn.Write([]byte(ehlo)); err != nil {
-		return protoResult{proto: "smtp", target: target, status: "ERROR", err: err}
-	}
-	n, err = conn.Read(buf)
-	if err != nil {
-		return protoResult{proto: "smtp", target: target, status: "ERROR", err: err}
-	}
-	resp := string(buf[:n])
-	if !strings.HasPrefix(resp, "250") {
-		return protoResult{proto: "smtp", target: target, status: "ERROR", err: fmt.Errorf("no 250 to EHLO: %q", resp[:min(n, 80)])}
-	}
-	return protoResult{proto: "smtp", target: target, status: "OK", rtt: time.Since(start)}
-}
-
-func testSSH(target string, timeout time.Duration) protoResult {
-	start := time.Now()
-	d := net.Dialer{Timeout: timeout}
-	conn, err := d.DialContext(context.Background(), "tcp", target)
-	if err != nil {
-		return protoResult{proto: "ssh", target: target, status: "ERROR", err: err}
-	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(timeout))
-	buf := make([]byte, 1024)
-	n, err := conn.Read(buf)
-	if err != nil {
-		return protoResult{proto: "ssh", target: target, status: "ERROR", err: err}
-	}
-	banner := string(buf[:n])
-	if !strings.HasPrefix(banner, "SSH-2.0-") {
-		return protoResult{proto: "ssh", target: target, status: "ERROR", err: fmt.Errorf("no SSH banner: %q", banner[:min(n, 80)])}
-	}
-	return protoResult{proto: "ssh", target: target, status: "OK", rtt: time.Since(start)}
 }
 
 func min(a, b int) int {

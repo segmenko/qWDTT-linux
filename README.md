@@ -1,32 +1,133 @@
-# qWDTT linux v1.1.6
+# qWDTT-linux
 
-CLI VPN клиент для Linux через TURN-серверы VK с WireGuard или Raw.
+[![GitHub release](https://img.shields.io/github/v/release/Gerasti/qWDTT-linux?display_name=tag)](https://github.com/Gerasti/qWDTT-linux/releases)
+[![GitHub stars](https://img.shields.io/github/stars/Gerasti/qWDTT-linux?style=flat)](https://github.com/Gerasti/qWDTT-linux/stargazers)
+[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
+
+**CLI VPN-клиент для Linux, использующий TURN-серверы VK.** Поддерживает подключения через WireGuard (TUN), Raw TUN и локальный SOCKS5-прокси.
+
+qWDTT-linux помогает управлять VPN-профилями из терминала: подключаться вручную или автоматически переключаться между профилями, проверять доступность серверов, настраивать DNS и исключения из туннеля, а также импортировать и распространять профили.
+
+> Документация описывает возможности и команды проекта. Доступность конкретного сервера, профиля или способа подключения зависит от его конфигурации (смотрите 'qwdtt test --help').
+
+## Содержание
+
+- [Возможности](#возможности)
+- [Быстрый старт](#быстрый-старт)
+- [Установка](#установка)
+  - [NixOS Module](#nixos-module)
+  - [Зависимости установки](#зависимости-установки)
+  - [Скачивание бинарника](#скачивание-и-установка-бинарника-из-release)
+  - [Сборка из исходников](#сборка-из-исходников)
+- [Использование](#использование)
+- [Команды](#команды)
+- [Флаги connect](#флаги-connect)
+- [Редактор bypass-списка](#редактор-bypass-списка-qwdtt-bl)
+- [Auto-switch и режимы подключения](#auto-switch-и-режимы-подключения)
+- [Форматы ссылок](#форматы-ссылок)
+- [Управление профилями](#управление-профилями)
+- [Подписки](#подписки-subscriptions)
+- [DNS Resolvers](#dns-resolvers)
+- [Suspend/Resume](#suspendresume)
+- [Требования](#требования)
+- [Лицензия](#лицензия)
 
 ## Возможности
 
-- TUN/TAP без sudo (capabilities)
-- Управление профилями с приоритетами
-- Auto-switch - переключение между профилями при сбоях
-- SOCKS5 режим (без root, через gVisor; несколько socks с разными портами)
-- Raw TUN/TAP режим (сырые IP-пакеты, минуя WireGuard)
-- Автоматическое переподключение после suspend/resume
-- Read-only профили через NixOS конфигурацию (с поддержкой sops-nix)
-- DNS resolvers: Yandex, Cloudflare, Google (UDP и DoH)
-- D-Bus уведомления о подключениях и событиях
-- Live вывод лога демона (`-log` флаг и `qwdtt log` команда)
-- share <name> — показ ссылки и QR-кода для профиля
-- import <name> — импорт профилей из JSON или ZIP файлов приложения андроид
-- test --group qubit — автотестирование работы ВСЕХ профилей группы qubit
-- subscription или sub для обновления профилей через HTTPs
-- bl — редактор списка обхода туннеля (beta bypass routes)
-- Debug режим для мониторинга соединения
+### Подключение и сеть
+
+- **Несколько режимов:** WireGuard через TUN, Raw TUN/TAP и SOCKS5 через gVisor.
+- **Работа без постоянного запуска от root:** TUN/TAP использует `cap_net_admin` capabilities; SOCKS5 работает без root.
+- **Auto-switch:** переключение между профилями при сбоях с учётом приоритетов.
+- **DNS:** Yandex, Cloudflare и Google через UDP или DNS-over-HTTPS, а также пользовательские resolvers.
+- **Bypass routes:** исключение доменов, IP и CIDR из туннеля; поддерживается JSON-файл и hot-reload с оговорёнными ограничениями.
+- **Suspend/Resume:** автоматическое переподключение после пробуждения системы с systemd.
+
+### Профили и управление
+
+- Управление профилями, группами, приоритетами и состояниями enable/disable.
+- Read-only профили через NixOS-модуль, в том числе с `sops-nix`.
+- Подписки с обновлением профилей по HTTPS.
+- Импорт профилей из JSON и ZIP, включая архивы мобильного приложения.
+- Экспорт профиля в виде share-ссылки и QR-кода.
+- Тестирование одного профиля или целой группы.
+
+### Диагностика и интеграция
+
+- Просмотр логов демона, в том числе в реальном времени.
+- Debug-режим для мониторинга состояния соединения.
+- D-Bus-уведомления о подключениях и событиях.
+- Bash- и Fish-autocompletion.
+
+## Быстрый старт
+
+После установки бинарника и настройки необходимых capabilities добавьте подписку с HTTPS-сервера. Подписка загрузит набор VPN-профилей:
+
+```bash
+# Добавить подписку (имя будет взято из JSON)
+qwdtt sub add https://example.com/sub.json
+
+# Или задать подписке своё имя
+qwdtt sub add "My VPN" https://example.com/sub.json
+
+# Посмотреть подписки и загруженные профили
+qwdtt sub show
+qwdtt list
+
+# Подключиться к нужному профилю
+qwdtt connect <profile>
+```
+
+Замените URL на адрес вашей подписки. Чтобы обновить профили из источника:
+
+```bash
+qwdtt sub update "My VPN"
+```
+
+**Важно:** обновление подписки заменяет все связанные с ней профили: старые удаляются, затем загружаются актуальные. Используйте только доверенные источники подписок.
+
+Если у вас есть отдельная ссылка `wdtt://`, профиль можно добавить вручную:
+
+```bash
+qwdtt add myserver 'wdtt://IP:56000:56001:0:PASS:HASH1,HASH2'
+qwdtt test myserver
+qwdtt connect myserver
+```
+
+Замените `IP`, `PASS` и `HASH1,HASH2` реальными значениями из вашей конфигурации. Не публикуйте ссылки и конфигурации, содержащие секреты.
+
+Для SOCKS5 вместо системного TUN:
+
+```bash
+qwdtt connect myserver -mode socks -socks-port 9050
+```
+
+Для автоматического переключения между включёнными профилями:
+
+```bash
+qwdtt connect -auto-switch
+```
+
+Подробные варианты команд и параметры приведены ниже.
+
+## Важные замечания по безопасности
+
+- Для режимов TUN/Raw требуется `cap_net_admin`; устанавливайте capability только для доверенного бинарника.
+- Если SOCKS5 публикуется на внешнем интерфейсе через `--pub`/`--public` или `-listen 0.0.0.0`, задайте `--socks-user` и `--socks-password`. Без аутентификации прокси может быть доступен другим устройствам в сети.
+- Профили, ссылки, пароли, Device ID и файлы подписок могут содержать чувствительные данные. Не добавляйте их в публичные issue, логи или репозиторий.
+- `qwdtt sub update` заменяет набор профилей соответствующей подписки. Перед обновлением убедитесь, что источник подписки доверенный.
+
+---
 
 ## Установка
 ### NixOS Module
 <details>
 <summary> show </summary>
 
-Автоматически настраивает capabilities
+Автоматически настраивает capabilities.
+
+Для удобной работы с NixOS-конфигурацией можно использовать **`tack`** — инструмент для pinning (фиксации) flake inputs, каналов Nix и локальных путей. Это помогает явно закреплять используемые источники и пути в конфигурации.
+
 
 **Пример конфигурации (`/etc/nixos/qwdtt-cli.nix`):**
 
@@ -304,7 +405,7 @@ qwdtt disconnect [profile] [--all] [-y]   - Отключиться от VPN (ali
 qwdtt switch                         - Переключить на следующий профиль в auto-switch режиме (alias: sw)
 qwdtt log [profile] [-n N] [-f]      - Показать лог демона (alias: lg; без профиля — autoswitch или активный)
 qwdtt share <name> [-qwdtt|-q] [-group GROUP] - Показать share-ссылку и QR-код (-qwdtt/-q: qwdtt://config? формат)
-qwdtt debug                          - Показать debug информацию о соединении (alias: deb)
+qwdtt debug [--proto ...] [--target host:port] [--timeout N] - Показать debug-информацию о соединении (alias: deb)
 qwdtt test [profile1 or link...] [флаги]    - Тестировать подключение (VKAuth, Workers, Connect, InternetCheck; без аргументов — все профили)
                                        Аргументы: имена профилей, маски, wdtt:// и qwdtt:// ссылки
 qwdtt add <name> <wdtt://... или "qwdtt://config?name=..."> - Добавить профиль
@@ -332,17 +433,16 @@ qwdtt test 'wdtt_*'                  - Протестировать все пр�
 # ВАЖНО: в fish и bash маску нужно заключать в кавычки, иначе её раскроет сам шелл
 qwdtt import <file.json|file.zip> [--dry-run] - Импортировать профили из JSON или ZIP (--dry-run: просмотр без сохранения)
 qwdtt bl <add|list|remove|find|init|load|unload> [-file PATH] [-p PROFILE] [-r] - Управление списком обхода туннеля (bypass routes) в JSON-файле
-  bl list (ls)             - Показать все домена из файла (отметки [!] и [-] для неприменённых/удалённых)
-  bl add <d1> [d2...] [-r] - Добавить домена/IP в файл (-r: hot-reload без переподключения)
-  bl remove (rm) <d1> [d2...] [-y] [-r] - Удалить домена из файла (-y: без подтверждения, -r: hot-reload)
-  bl find (fd) <d1> [d2...] - Проверить, есть ли домена в файле
-  bl init [PATH]           - Создать новый bl-file (по умолчанию: qwdtt_bl.json в текущей директории)
-  bl load <path>           - Подменить/включить bl-file для уже запущенного tun/raw/socks соединения БЕЗ переподключения
-                             (домены сливаются с -bl; -file/-f PATH обязательны для add/remove/find/list/init)
-  bl unload [-p PROFILE]   - Hot-reload: использовать только inline -bl домены, отбросить bl-file
-                             (без переподключения; без флагов — автоопределение TUN/RAW профиля; -p для socks)
-  Без -file/-p/--profile: bl add/remove/list/find/load/unload автоопределяют
-  bl-file текущего запущенного профиля (TUN/RAW); для socks указывайте -p/--profile
+  bl list                   - Показать домены из файла (отметки [!] и [-] для неприменённых/удалённых)
+  bl add <d1> [d2...] [-r]  - Добавить домены/IP в файл (-r: hot-reload без переподключения)
+  bl remove <d1> [d2...] [-r] - Удалить домены из файла (-r: hot-reload без переподключения)
+  bl find <d1> [d2...]      - Проверить, есть ли домены в файле
+  bl init [PATH]            - Создать новый bl-file (по умолчанию: qwdtt_bl.json в текущей директории)
+  bl load <path>            - Подменить bl-file для уже запущенного tun/raw/socks соединения без переподключения
+  bl unload [-p PROFILE]    - Оставить только inline -bl домены, отбросив bl-file
+  Для подкоманд, кроме init, можно указать -file PATH или -p/--profile PROFILE;
+  без этих флагов программа пытается автоопределить bl-file текущего запущенного профиля.
+  Для socks-профилей указывайте -p/--profile.
 qwdtt subscription <add|remove|show|move|update> [флаги] - Управление подписками (alias: sub)
   add <url>                    - Добавить подписку (имя берётся из JSON subscriptionName)
   add <name> <url>             - Добавить подписку с явным именем
@@ -354,6 +454,21 @@ qwdtt device-id [id]                 - Показать/установить Dev
 qwdtt regenerate-id                  - Перегенерировать Device ID
 qwdtt version                        - Версия (alias: --version)
 qwdtt help                           - Показать справку (alias: -h, --help)
+```
+
+### Параметры `debug`
+
+- `--proto LIST` — последовательно проверить указанные протоколы; доступны `tls1.0`, `tls1.1`, `tls1.2`, `tls1.3`, `http1`, `http2`, `http3`. По умолчанию проверяются все.
+- `--target host:port` — адрес для проверки (по умолчанию `harizma.ai:443`).
+- `--timeout N` — таймаут dial/handshake в секундах (по умолчанию `2`).
+
+Примеры:
+
+```bash
+qwdtt debug --proto tls1.2,tls1.3
+qwdtt debug --proto http2,http3
+qwdtt debug --target example.com:443 --proto tls1.2,tls1.3,http1,http2
+qwdtt debug --target example.com:443 --proto tls1.3 --timeout 3
 ```
 
 ### Короткие алиасы
@@ -402,7 +517,7 @@ mv     - move
 - `-transport TRANSPORT` - транспорт до TURN-relay: `udp` или `tcp` (default: udp). Использовать `tcp`, если UDP до TURN-relay блокируется
 - `-log` - выводить лог демона в терминал в реальном времени
 - `-bl` / `--black-list` - обход туннеля для указанных доменов/IP/CIDR: они идут напрямую, остальное — через туннель (режимы `tun`, `raw` и `socks`)
-  - Через запятую, например: `-bl vk.ru,yandex.ru`
+  - Домены передаются через пробел после флага, например: `-bl vk.ru yandex.ru`; их также можно передать позиционными аргументами после `-bl`.
   - В режиме `socks` bypass работает на уровне SOCKS5-прокси: запросы к этим доменам/IP идут напрямую, не через туннель
 - `-bl-file PATH` / `--black-list-file` - прочитать домены из JSON-файла (поле `bypassRoutes`), можно комбинировать с `-bl`
   - Пример: `-bl-file ./qwdtt_bypass_sites.json`
@@ -418,20 +533,20 @@ mv     - move
 
 ```bash
 # Показать все домены из файла (отметки [!] и [-] для неприменённых/удалённых)
-qwdtt bl list -file ./qwdtt_bypass_sites.json      # alias: ls
+qwdtt bl list -file ./qwdtt_bypass_sites.json
 
 # Добавить домены/IP (при необходимости файл создастся)
 qwdtt bl add vk.ru yandex.ru -file ./qwdtt_bypass_sites.json
 # -r: применить изменения на лету без переподключения
 qwdtt bl add vk.ru yandex.ru -file ./qwdtt_bypass_sites.json -r
 
-# Удалить домены (запрашивает подтверждение, -y — без него)
-qwdtt bl rm vk.ru -file ./qwdtt_bypass_sites.json
+# Удалить домены
+qwdtt bl remove vk.ru -file ./qwdtt_bypass_sites.json
 # -r: применить удаление на лету
-qwdtt bl rm vk.ru -file ./qwdtt_bypass_sites.json -r -y
+qwdtt bl remove vk.ru -file ./qwdtt_bypass_sites.json -r
 
 # Проверить, есть ли домены в файле
-qwdtt bl find yandex.ru -file ./qwdtt_bypass_sites.json   # alias: fd
+qwdtt bl find yandex.ru -file ./qwdtt_bypass_sites.json
 
 # Подменить bl-file у уже запущенного соединения (tun/raw/socks) без переподключения
 qwdtt con myserver -bl-file ./qwdtt_bypass_sites.json
@@ -443,11 +558,10 @@ qwdtt bl unload                                       # автоопределе
 qwdtt bl unload -p socks-profile                      # для socks профиля
 ```
 
-- `-file PATH` (или `-f`) обязателен для add/remove/find/list/init. Поддерживаются `~` и переменные окружения (`$ENV`) в пути.
-- `-p PROFILE` (или `-p`) для целевого socks-профиля; без него bl-file автоопределяется для TUN/RAW.
-- `-r` / `--reload` — применить изменения на лету (hot-reload) без переподключения.
+- Для всех подкоманд, кроме `init`, можно указать `-file PATH` или `-p/--profile PROFILE`; если флаги не заданы, программа пытается автоматически определить bl-file текущего запущенного профиля.
+- `-p` / `--profile PROFILE` задаёт целевой профиль; используйте его, в частности, для SOCKS-профилей.
+- `-r` / `--reload` — применить изменения на лету (hot-reload) без переподключения. Флаг доступен для `add` и `remove`.
   - **Важно:** для `socks`‑профиля hot‑reload меняет лишь его users‑level bypass‑список; если параллельно запущен `tun`/`raw`‑профиль, kernel‑роуты к его доменам будут пересинхронизированы только при следующем connect kernel‑профиля (см. known limitation выше).
-- `-y` — пропустить подтверждение при удалении.
 - Формат поля `bypassRoutes` (массив или строка с переносами) сохраняется при редактировании; для нового файла создаётся заголовок `qwdtt-bypass`.
 - IDN-домены (втб.рф) хранятся в punycode (xn--), а при выводе (`list`) показываются в Unicode.
 - `list` помечает неприменённые домены `[!]` и удалённые без `-r` — `[-]`.
@@ -489,14 +603,10 @@ qwdtt bl unload -p socks-profile                      # для socks профи�
 - `-dis` / `-disabled` - тестировать только отключённые профили
 - `-group GROUP` - тестировать все профили группы
 - `-sub` - тестировать все профили, управляемые подписками
-- `-mode MODE` - режим подключения: `tun`, `socks` или `raw` (default: tun)
-- `-socks-port PORT` - порт SOCKS5 (default: 9050, с `-mode socks`)
-- `-socks-user USER` - логин SOCKS5 (только с `-mode socks`)
-- `-socks-password PASS` - пароль SOCKS5 (только с `-mode socks`)
-- `-pub` / `--public` - слушать на 0.0.0.0 вместо 127.0.0.1 (только с `-mode socks`)
-  - При публичном доступе рекомендуется `-socks-user` и `-socks-password` для аутентификации (иначе — предупреждение)
-- `-listen ADDR` - привязать SOCKS5 к конкретному адресу вместо 127.0.0.1 (только с `-mode socks`)
-  - Пример: `0.0.0.0`, `192.168.1.5` (не совместим с `-pub`/`--public`)
+- `-mode MODE` - режим подключения: `tun` или `socks` (default: tun; режим `raw` в справке `test` не указан)
+- `-socks-port N` - порт SOCKS5 (default: 9050, с `-mode socks`)
+- `-timeout N` - таймаут тестирования подключения в секундах (default: 10)
+- `-delay N` - пауза между профилями в секундах (default: 5)
 - `-transport TRANSPORT` - транспорт до TURN-relay: `udp` или `tcp` (default: udp)
 - `-timeout N` - таймаут подключения в секундах (default: 10)
 - `-delay N` - пауза между профилями в секундах (default: 5)
@@ -684,50 +794,6 @@ qwdtt sub rm "Qubit VPN" -y
 - D-Bus session bus (для уведомлений)
 - Версия ядра => 4.14 (MSS clamp, стабильность для режима Raw)
 
-## Структура проекта
-
-```
-.
-├── cli.go                # Точка входа
-├── connect.go            # Логика подключения
-├── commands.go           # Команды управления профилями
-├── daemon.go             # Демонизация и PID-файлы
-├── config.go             # Конфигурация и Device ID
-├── utils.go              # Вспомогательные функции
-├── notify.go             # D-Bus уведомления
-├── captcha_socket.go     # Сокет для капчи
-├── profile.go            # Работа с профилями
-├── subscription.go       # Управление подписками (HTTPS JSON)
-├── suspend.go            # Мониторинг suspend/resume
-├── test.go               # Команда test (VKAuth, Workers, Connect, InternetCheck)
-├── translit.go           # Транслитерация имён
-├── url_parser.go         # Парсинг wdtt:// и qwdtt:// URL
-├── wireguard_linux.go    # WireGuard интеграция (netlink/wgctrl, capabilities)
-├── qwdtt_bypass_sites.json # Пример файла bypass-маршрутов (поле bypassRoutes)
-├── internal/core/        # Core библиотека (TURN, DTLS, DoH, captcha, bypass и др.)
-│   ├── core.go           # Ядро подключения
-│   ├── session.go        # Сессии и автопереключение
-│   ├── dispatcher.go     # Диспетчер пакетов
-│   ├── tun_linux.go      # Raw TUN/TAP, маршруты, MSS clamp (nftables)
-│   ├── bypass_routes_linux.go # Bypass-маршруты
-│   ├── captcha_v2.go     # VK captcha (Go solver)
-│   ├── captcha_v2_slider.go # VK captcha slider
-│   ├── wireproxy_runner.go # SOCKS5 режим (wireproxy)
-│   ├── doh.go            # DNS-over-HTTPS
-│   ├── obfs.go           # Обфускация
-│   ├── protocol.go       # Протокол обмена
-│   ├── wgconfig.go       # WireGuard конфигурация
-│   └── ...               # прочие модули
-├── modules/nixos/        # NixOS module
-│   └── default.nix       # NixOS security wrapper
-├── completions/          # Bash/Fish автодополнения
-├── flake.nix             # Nix flake конфигурация
-├── go.mod                # Go dependencies
-├── go.sum                # Контрольные суммы зависимостей
-├── vendor/               # Вендорированные зависимости
-└── LICENSE               # GNU GPL-3.0
-```
-
 ## Лицензия
 
-GNU GPL-3.0
+[GNU GPL-3.0](LICENSE)

@@ -13,7 +13,7 @@ let
 
   qwdtt-package = pkgs.buildGoModule {
     pname = "qwdtt";
-    version = "1.1.6";
+    version = "1.1.8";
 
     src = ./../..;
     vendorHash = null;
@@ -263,6 +263,7 @@ in
         Profiles are always created for root.
       '';
     };
+
   };
 
   config = mkIf cfg.enable {
@@ -442,6 +443,10 @@ in
         group = cfg.wrappers.group;
         permissions = "u+rx,g+x";
       };
+    };
+
+    programs.chromium.extraOpts = mkBefore {
+        DnsOverHttpsMode = "off";
     };
 
     programs.bash.completion.enable = mkIf cfg.enableBashIntegration true;
