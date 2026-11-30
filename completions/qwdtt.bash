@@ -167,7 +167,11 @@ _qwdtt_completions() {
             fi
             ;;
         debug|deb)
-            # These commands don't take arguments
+            if [[ $cur == -* ]]; then
+                COMPREPLY=( $(compgen -W "--proto --target --timeout" -- "$cur") )
+            elif [[ $prev == "-proto" || $prev == "--proto" ]]; then
+                COMPREPLY=( $(compgen -W "tls1.0 tls1.1 tls1.2 tls1.3 http1 http2 http3" -- "$cur") )
+            fi
             ;;
         list)
             if [[ $COMP_CWORD -ge 2 && $cur != -* ]]; then

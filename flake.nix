@@ -28,7 +28,7 @@
         qwdtt = final.callPackage ({ buildGoModule, lib }:
           buildGoModule {
             pname = "qwdtt";
-            version = "1.1.6";
+            version = "1.1.8";
 
             src = ./.;
             vendorHash = null;
