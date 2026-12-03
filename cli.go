@@ -112,12 +112,30 @@ Device ID Management:
   device-id [id]              Show or set Device ID (alias: id)
   regenerate-id               Generate a new Device ID
 
+VK Auth:
+  login                             Authorize via VK OAuth (browser flow).
+                                        Prints an authorization URL to open in
+                                        your browser; paste the redirect URL
+                                        back after VK authorization. After
+                                        login, an access token is stored and
+                                        used automatically for account-mode
+                                        connections.
+                                        Examples:
+                                          qwdtt login
+                                          qwdtt login --exit   (logout)
+  login --show                    Show stored VK auth state (mode, token, files)
+  login --exit                    Logout: clear stored VK account token and exit
+  connect --anon / --anonymus     Force the old anonymous VK auth (no account)
+                                      Overrides account mode for this connection.
+
 General Commands:
   version                     Show version
   help                        Show this message
 
 Connect Flags:
   -workers N                  Number of workers, multiple of 9 (default: 9)
+  -anon, --anonymus           Force anonymous VK auth (skip account login)
+                                Overrides vk_auth=account from the profile.
   -mtu N                      Tunnel MTU (default: 1280, max: 1500)
   -hashes H1,H2               Override profile VK hashes
   -dns RESOLVER               DNS resolver (default: yandex)
@@ -252,6 +270,8 @@ func main() {
 	switch cmd {
 	case "connect", "con":
 		connectCmd()
+	case "login":
+		loginCmd()
 	case "disconnect", "discon":
 		disconnectCmd()
 	case "switch", "sw":

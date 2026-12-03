@@ -4311,3 +4311,70 @@ func printSubscriptionOpResult(name, url string, created, removed []string, sub 
 	}
 	fmt.Printf("  URL:\n    %s\n", url)
 }
+
+func loginCmd() {
+	fs := flag.NewFlagSet("login", flag.ExitOnError)
+	doExit := fs.Bool("exit", false, "Logout: clear stored VK account token and exit")
+	doShow := fs.Bool("show", false, "Show stored VK auth state and exit")
+	flagArgs, _ := splitFlagsAndArgs(fs, os.Args[2:])
+	fs.Parse(flagArgs)
+
+	core.SetVkAuthStatePath(filepath.Join(configDir(), "vk_auth_state.json"))
+
+	// --exit means logout: clear the stored VK account token and exit.
+	if *doExit {
+		if err := core.ClearVkAccount(); err != nil {
+			log.Printf("[WARNING] failed to clear VK account: %v", err)
+		}
+		fmt.Println("[OK] VK account logged out (token cleared).")
+		os.Exit(0)
+	}
+
+	if *doShow {
+		mode, path := core.GetPersistentVkAuthState()
+		fmt.Printf("VK auth (global):\n")
+		fmt.Printf("  vk_auth: %s (default: anonymous)\n", mode)
+		fmt.Printf("  vk_anon_path: %s (default: vkcalls)\n", path)
+		if core.HasVkAccount() {
+			tok := core.GetVkAccountToken()
+			fmt.Printf("  vk_account_token: %s...\n", tok[:min(8, len(tok))])
+		} else {
+			fmt.Printf("  vk_account_token: (none stored)\n")
+		}
+		stateFile := filepath.Join(configDir(), "vk_auth_state.json")
+		if _, err := os.Stat(stateFile); err == nil {
+			fmt.Printf("  state file: %s\n", stateFile)
+		}
+		acctFile := core.VkAccountPath()
+		if _, err := os.Stat(acctFile); err == nil {
+			fmt.Printf("  account file: %s\n", acctFile)
+		}
+		fmt.Println()
+		if mode == "account" && core.HasVkAccount() {
+			fmt.Println("VK account login is ON. qwdtt connect will use the stored VK account token.")
+			fmt.Println("  To force the old anonymous path: qwdtt connect --anon <profile>")
+		} else if mode == "account" {
+			fmt.Println("Account mode is ON but no VK account token is stored.")
+			fmt.Println("  Run: qwdtt login  (opens browser for VK OAuth)")
+		} else {
+			fmt.Println("Account mode is OFF. connect uses the anonymous VK path (default).")
+			fmt.Println("  Run: qwdtt login  (opens browser for VK OAuth)")
+		}
+		return
+	}
+
+	// OAuth implicit flow (matches Android WebView OAuth, no phone required)
+	ctx := context.Background()
+
+	acct, err := core.LoginVkAccountOAuth(ctx)
+	if err != nil {
+		log.Fatalf("[ERROR] VK OAuth login failed: %v", err)
+	}
+
+	mode, _ := core.GetPersistentVkAuthState()
+	fmt.Printf("[OK] VK OAuth login succeeded (mode: %s). Token stored.\n", mode)
+	fmt.Printf("  user_id=%s\n", acct.UserID)
+	fmt.Println("  qwdtt connect will now use VK account auth by default.")
+	fmt.Println("  Use qwdtt connect --anon to force the anonymous path.")
+}
+

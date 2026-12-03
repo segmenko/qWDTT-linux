@@ -166,6 +166,8 @@ func connectCmd() {
 	socksPort := fs.Int("socks-port", defaultSocksPort, "SOCKS5 port (only with -mode socks)")
 	rawPort := fs.Int("raw-port", 56003, "Server raw port (only with -mode raw)")
 	transport := fs.String("transport", "udp", "Transport to TURN relay: udp or tcp (default udp). Use tcp where UDP is blocked")
+	vkAnon := fs.Bool("anon", false, "Force anonymous VK auth (skip account login); alias: --anonymus")
+	fs.BoolVar(vkAnon, "anonymus", false, "Alias for --anon")
 	logFlag := fs.Bool("log", false, "Показывать лог демона в терминале в реальном времени")
 	autoStop := fs.Bool("toggle", false, "Stop running profile, or start if not running")
 	blackList := fs.String("black-list", "", "Black-list domains: these go direct (rest through tunnel). Space-separated. TUN mode only")
@@ -278,6 +280,23 @@ func connectCmd() {
 	if !*autoSwitch {
 		if _, err := loadProfile(daemonProfile); err != nil {
 			log.Fatalf("[ERROR] Профиль '%s' не найден: %v", daemonProfile, err)
+		}
+	}
+
+	// --- VK auth mode resolution (global, applies to all profiles) ---
+	// Default: account mode if persistently configured; --anon forces
+	// anonymous for this connection only.
+	core.SetVkAuthStatePath(filepath.Join(configDir(), "vk_auth_state.json"))
+	vkAuthMode, vkAnonPath := core.GetPersistentVkAuthState()
+	if *vkAnon {
+		vkAuthMode = "anonymous"
+	}
+	core.SetVkAuthMode(vkAuthMode)
+	core.SetVkAnonPath(vkAnonPath)
+
+	if vkAuthMode == "account" && !*vkAnon {
+		if !core.HasVkAccount() {
+			log.Fatalf("[ERROR] VK account login is required but no VK account token is stored.\nRun: qwdtt login  (opens browser for VK OAuth, stores access token)\n  (or use qwdtt connect --anon to force the old anonymous VK path)")
 		}
 	}
 
@@ -630,7 +649,7 @@ func connectCmd() {
 				success, wasResume, fatalErr := tryConnectProfile(
 					currentProfile,
 					*workers, *mtu, *hashes, *dns, *captcha, *timeout,
-					*autoSwitch, *mode, *socksPort, *socksUser, *socksPass, *socksBindAddr, *socksListen, *rawPort, *transport,
+					*autoSwitch, *mode, *socksPort, *socksUser, *socksPass, *socksBindAddr, *socksListen, *rawPort, *transport, *vkAnon,
 					sigCh, stopCh, cs.SolveChan(), sw.get(),
 					splitCfg,
 					false,        // shouldSetActive: handled in connectCmd for non-autoswitch
@@ -692,6 +711,7 @@ func tryConnectProfile(
 	socksListenAddr string,
 	rawPort int,
 	transport string,
+	anon bool,
 	sigCh chan os.Signal,
 	stopCh chan struct{},
 	captchaCh <-chan string,
@@ -717,6 +737,16 @@ func tryConnectProfile(
 		deviceID = getOrCreateDeviceID()
 	}
 
+	// Apply global VK auth mode (persistent state) so the child daemon uses
+	// the same mode as the parent connect invocation.
+	core.SetVkAuthStatePath(filepath.Join(configDir(), "vk_auth_state.json"))
+	vkAuthMode, vkAnonPath := core.GetPersistentVkAuthState()
+	if anon {
+		vkAuthMode = "anonymous"
+	}
+	core.SetVkAuthMode(vkAuthMode)
+	core.SetVkAnonPath(vkAnonPath)
+
 	cfg := core.Config{
 		PeerAddr:    prof.PeerAddr,
 		Password:    prof.Password,
@@ -733,6 +763,7 @@ func tryConnectProfile(
 		SocksPort:   socksPort,
 		SocksUser:   socksUser,
 		SocksPass:   socksPass,
+		VKAccountToken: core.GetVkAccountToken(),
 		RawMode:     mode == "raw",
 		RawPort:     strconv.Itoa(rawPort),
 		Transport:   transport,

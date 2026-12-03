@@ -81,6 +81,11 @@ func (cs *CaptchaSocket) handleConn(conn net.Conn) {
 			}
 			break
 		}
+		if strings.HasPrefix(line, "TURN_CREDS|") {
+			// VK account TURN credentials supplied via stdin/socket.
+			core.HandleTurnCredsStdinLine(line)
+			break
+		}
 		if strings.HasPrefix(line, "BL_RELOAD|") {
 			newFile := strings.TrimPrefix(line, "BL_RELOAD|")
 			fmt.Fprintf(conn, "%s\n", handleBlReload(newFile))
@@ -186,6 +191,11 @@ func forwardStdinToSocket(socketPath string, stopCh <-chan struct{}) {
 		if strings.HasPrefix(line, "CAPTCHA_RESULT|") {
 			if err := sendCaptchaResult(socketPath, strings.TrimPrefix(line, "CAPTCHA_RESULT|")); err != nil {
 				fmt.Fprintf(os.Stderr, "[WARNING] Не удалось отправить результат капчи: %v\n", err)
+			}
+		}
+		if strings.HasPrefix(line, "TURN_CREDS|") {
+			if err := sendCaptchaResult(socketPath, line); err != nil {
+				fmt.Fprintf(os.Stderr, "[WARNING] Не удалось отправить TURN_CREDS: %v\n", err)
 			}
 		}
 	}

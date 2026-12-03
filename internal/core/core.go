@@ -36,6 +36,11 @@ type Config struct {
 	NoDTLS        bool
 	Transport     string
 	RawPort       string
+
+	// VKAccountToken is the stored VK user access token (obtained via OAuth).
+	// When non-empty and VKAuthMode == "account", the token chain skips
+	// get_anonym_token and uses this user token directly.
+	VKAccountToken string
 }
 
 type EventType string

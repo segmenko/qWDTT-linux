@@ -92,7 +92,7 @@ func WorkerGroup(
 			case <-credsCtx.Done():
 			}
 		}()
-		user, pass, turnURLs, err := GetCreds(credsCtx, hash, credStreamID, deviceID, captchaResultChan, getCaptchaMode, emitCaptchaRequest, emitLog)
+		user, pass, turnURLs, err := GetCreds(credsCtx, hash, credStreamID, deviceID, GetVkAccountToken(), captchaResultChan, getCaptchaMode, emitCaptchaRequest, emitLog)
 		credsCancel()
 		if err == nil {
 			creds = &Credentials{User: user, Pass: pass, TurnURLs: turnURLs, CacheStreamID: credStreamID}
@@ -146,7 +146,7 @@ func WorkerGroup(
 		getStreamCache(credStreamID).invalidate(credStreamID)
 		refreshCtx, refreshCancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer refreshCancel()
-		u, p, urls, refreshErr := GetCreds(refreshCtx, hash, credStreamID, deviceID, captchaResultChan, getCaptchaMode, emitCaptchaRequest, emitLog)
+		u, p, urls, refreshErr := GetCreds(refreshCtx, hash, credStreamID, deviceID, GetVkAccountToken(), captchaResultChan, getCaptchaMode, emitCaptchaRequest, emitLog)
 		if refreshErr != nil {
 			log.Printf("[TURN] Не удалось обновить креды после %s: %v", reason, refreshErr)
 			return false

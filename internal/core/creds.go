@@ -374,7 +374,7 @@ func vkDelayRandom(minMs, maxMs int) {
 
 // ─── Cached credential fetcher ───
 
-func getVkCredsCached(ctx context.Context, link string, streamID int, deviceID string, captchaResultChan chan string, getCaptchaMode func() string, emitCaptchaRequest func(mode, redirectURI, sessionToken string), emitLog func(msg string)) (string, string, []string, error) {
+func getVkCredsCached(ctx context.Context, link string, streamID int, deviceID string, vkAccountToken string, captchaResultChan chan string, getCaptchaMode func() string, emitCaptchaRequest func(mode, redirectURI, sessionToken string), emitLog func(msg string)) (string, string, []string, error) {
 	cache := getStreamCache(streamID)
 	cacheID := getCacheID(streamID)
 
@@ -404,7 +404,7 @@ func getVkCredsCached(ctx context.Context, link string, streamID int, deviceID s
 		return cache.creds.Username, cache.creds.Password, cloneStringSlice(cache.creds.ServerAddrs), nil
 	}
 
-	user, pass, addrs, err := fetchVkCredsSerialized(ctx, link, streamID, deviceID, captchaResultChan, getCaptchaMode, emitCaptchaRequest, emitLog)
+	user, pass, addrs, err := fetchVkCredsSerialized(ctx, link, streamID, deviceID, vkAccountToken, captchaResultChan, getCaptchaMode, emitCaptchaRequest, emitLog)
 	if err != nil {
 		return "", "", nil, err
 	}
@@ -426,7 +426,7 @@ var (
 	globalLastVkFetchTime time.Time
 )
 
-func fetchVkCredsSerialized(ctx context.Context, link string, streamID int, deviceID string, captchaResultChan chan string, getCaptchaMode func() string, emitCaptchaRequest func(mode, redirectURI, sessionToken string), emitLog func(msg string)) (string, string, []string, error) {
+func fetchVkCredsSerialized(ctx context.Context, link string, streamID int, deviceID string, vkAccountToken string, captchaResultChan chan string, getCaptchaMode func() string, emitCaptchaRequest func(mode, redirectURI, sessionToken string), emitLog func(msg string)) (string, string, []string, error) {
 	vkRequestMu.Lock()
 	defer vkRequestMu.Unlock()
 
@@ -448,12 +448,16 @@ func fetchVkCredsSerialized(ctx context.Context, link string, streamID int, devi
 		globalLastVkFetchTime = time.Now()
 	}()
 
-	return fetchVkCreds(ctx, link, streamID, deviceID, captchaResultChan, getCaptchaMode, emitCaptchaRequest, emitLog)
+	return fetchVkCreds(ctx, link, streamID, deviceID, vkAccountToken, captchaResultChan, getCaptchaMode, emitCaptchaRequest, emitLog)
 }
 
 // ─── Main credential fetcher (rotates through stable credential sets) ───
 
-func fetchVkCreds(ctx context.Context, link string, streamID int, deviceID string, captchaResultChan chan string, getCaptchaMode func() string, emitCaptchaRequest func(mode, redirectURI, sessionToken string), emitLog func(msg string)) (string, string, []string, error) {
+func fetchVkCreds(ctx context.Context, link string, streamID int, deviceID string, vkAccountToken string, captchaResultChan chan string, getCaptchaMode func() string, emitCaptchaRequest func(mode, redirectURI, sessionToken string), emitLog func(msg string)) (string, string, []string, error) {
+	if getVkAuthMode() == "account" {
+		return fetchAccountVkCreds(ctx, link, streamID, vkAccountToken)
+	}
+
 	if time.Now().Unix() < globalCaptchaLockout.Load() {
 		return "", "", nil, fmt.Errorf("CAPTCHA_WAIT_REQUIRED: global lockout active")
 	}
@@ -484,7 +488,7 @@ func fetchVkCreds(ctx context.Context, link string, streamID int, deviceID strin
 		creds := vkCredentialsList[attempt%len(vkCredentialsList)]
 		log.Printf("[STREAM %d] [VK Auth] Trying credentials: client_id=%s (attempt %d/%d)", streamID, creds.ClientID, attempt+1, vkCredentialAttemptLimit)
 
-		user, pass, addrs, err := getTokenChain(ctx, link, streamID, deviceID, creds, jar, captchaResultChan, getCaptchaMode, emitCaptchaRequest)
+		user, pass, addrs, err := getTokenChain(ctx, link, streamID, deviceID, creds, jar, vkAccountToken, captchaResultChan, getCaptchaMode, emitCaptchaRequest)
 
 		if err == nil {
 			log.Printf("[STREAM %d] [VK Auth] Success with client_id=%s", streamID, creds.ClientID)
@@ -820,7 +824,7 @@ func turnURLsToAddresses(urls []string) []string {
 
 // ─── Token chain: anon_token → getCallPreview → getAnonymousToken → OK session → joinConversation → TURN creds ───
 
-func getTokenChain(ctx context.Context, link string, streamID int, deviceID string, creds VKCredentials, jar tlsclient.CookieJar, captchaResultChan chan string, getCaptchaMode func() string, emitCaptchaRequest func(mode, redirectURI, sessionToken string)) (string, string, []string, error) {
+func getTokenChain(ctx context.Context, link string, streamID int, deviceID string, creds VKCredentials, jar tlsclient.CookieJar, accountToken string, captchaResultChan chan string, getCaptchaMode func() string, emitCaptchaRequest func(mode, redirectURI, sessionToken string)) (string, string, []string, error) {
 	profile := getRandomProfile()
 	if saved, err := LoadProfileFromDisk(); err == nil && saved != nil && strings.TrimSpace(saved.UserAgent) != "" {
 		profile = saved.Profile
@@ -886,19 +890,28 @@ func getTokenChain(ctx context.Context, link string, streamID int, deviceID stri
 		return resp, nil
 	}
 
-	// Step 1: get_anonym_token
-	data := fmt.Sprintf("client_id=%s&token_type=messages&client_secret=%s&version=1&app_id=%s", creds.ClientID, creds.ClientSecret, creds.ClientID)
-	resp, err := doRequest(data, "https://login.vk.ru/?act=get_anonym_token")
-	if err != nil {
-		return "", "", nil, err
-	}
-	dataMap, ok := resp["data"].(map[string]interface{})
-	if !ok {
-		return "", "", nil, fmt.Errorf("unexpected anon token response: %v", resp)
-	}
-	token1, ok := dataMap["access_token"].(string)
-	if !ok {
-		return "", "", nil, fmt.Errorf("missing access_token in response: %v", resp)
+	// Step 1: get_anonym_token (skipped when using VK account token)
+	var token1 string
+	var data string
+	var resp map[string]interface{}
+	if accountToken != "" {
+		token1 = accountToken
+		log.Printf("[STREAM %d] [VK Auth] Using VK account token (skipping get_anonym_token)", streamID)
+	} else {
+		data = fmt.Sprintf("client_id=%s&token_type=messages&client_secret=%s&version=1&app_id=%s", creds.ClientID, creds.ClientSecret, creds.ClientID)
+		var err error
+		resp, err = doRequest(data, "https://login.vk.ru/?act=get_anonym_token")
+		if err != nil {
+			return "", "", nil, err
+		}
+		dataMap, ok := resp["data"].(map[string]interface{})
+		if !ok {
+			return "", "", nil, fmt.Errorf("unexpected anon token response: %v", resp)
+		}
+		token1, ok = dataMap["access_token"].(string)
+		if !ok {
+			return "", "", nil, fmt.Errorf("missing access_token in response: %v", resp)
+		}
 	}
 
 	vkDelayRandom(100, 150)
@@ -915,13 +928,22 @@ func getTokenChain(ctx context.Context, link string, streamID int, deviceID stri
 
 	vkDelayRandom(200, 400)
 
-	// Step 3: getAnonymousToken (with captcha handling)
-	data = fmt.Sprintf("vk_join_link=https://vk.com/call/join/%s&name=%s&access_token=%s", link, escapedName, token1)
-	urlAddr := fmt.Sprintf("https://api.vk.ru/method/calls.getAnonymousToken?v=5.275&client_id=%s", creds.ClientID)
-
+	// Step 3: getAnonymousToken (anonymous mode) / getAnonymCallToken (account mode, with captcha handling)
 	var token2 string
+	var useAnonymCallToken bool
 	var savedProfile *SavedProfile
 	savedProfile, _ = LoadProfileFromDisk()
+
+	var urlAddr string
+	if accountToken != "" {
+		useAnonymCallToken = true
+		data = fmt.Sprintf("vk_join_link=https://vk.com/call/join/%s&name=%s&access_token=%s", link, escapedName, token1)
+		urlAddr = fmt.Sprintf("https://api.vk.ru/method/messages.getAnonymCallToken?v=5.275&client_id=%s", creds.ClientID)
+		log.Printf("[STREAM %d] [VK Auth] Using messages.getAnonymCallToken for account mode", streamID)
+	} else {
+		data = fmt.Sprintf("vk_join_link=https://vk.com/call/join/%s&name=%s&access_token=%s", link, escapedName, token1)
+		urlAddr = fmt.Sprintf("https://api.vk.ru/method/calls.getAnonymousToken?v=5.275&client_id=%s", creds.ClientID)
+	}
 
 	for attempt := 0; ; attempt++ {
 		resp, err = doRequest(data, urlAddr)
@@ -931,7 +953,7 @@ func getTokenChain(ctx context.Context, link string, streamID int, deviceID stri
 
 		if errObj, hasErr := resp["error"].(map[string]interface{}); hasErr {
 			if callErr := fatalCallError(resp); callErr != nil {
-				log.Printf("[STREAM %d] [VK Auth] getAnonymousToken returned non-retryable call error: %v", streamID, callErr)
+				log.Printf("[STREAM %d] [VK Auth] step3 returned non-retryable call error: %v", streamID, callErr)
 				return "", "", nil, callErr
 			}
 
@@ -971,11 +993,20 @@ func getTokenChain(ctx context.Context, link string, streamID int, deviceID stri
 
 		respMap, okLoop := resp["response"].(map[string]interface{})
 		if !okLoop {
-			return "", "", nil, fmt.Errorf("unexpected getAnonymousToken response: %v", resp)
+			return "", "", nil, fmt.Errorf("unexpected step3 response: %v", resp)
 		}
-		token2, okLoop = respMap["token"].(string)
-		if !okLoop {
-			return "", "", nil, fmt.Errorf("missing token in response: %v", resp)
+
+		if useAnonymCallToken {
+			// messages.getAnonymCallToken returns token for account mode
+			token2, okLoop = respMap["token"].(string)
+			if !okLoop {
+				return "", "", nil, fmt.Errorf("missing token in getAnonymCallToken response: %v", resp)
+			}
+		} else {
+			token2, okLoop = respMap["token"].(string)
+			if !okLoop {
+				return "", "", nil, fmt.Errorf("missing token in response: %v", resp)
+			}
 		}
 		break
 	}
@@ -1246,8 +1277,8 @@ func isWebViewCaptchaTimeout(err error) bool {
 }
 
 // GetCreds returns TURN credentials for a given stream.
-func GetCreds(ctx context.Context, link string, streamID int, deviceID string, captchaResultChan chan string, getCaptchaMode func() string, emitCaptchaRequest func(mode, redirectURI, sessionToken string), emitLog func(msg string)) (string, string, []string, error) {
-	return getVkCredsCached(ctx, link, streamID, deviceID, captchaResultChan, getCaptchaMode, emitCaptchaRequest, emitLog)
+func GetCreds(ctx context.Context, link string, streamID int, deviceID string, vkAccountToken string, captchaResultChan chan string, getCaptchaMode func() string, emitCaptchaRequest func(mode, redirectURI, sessionToken string), emitLog func(msg string)) (string, string, []string, error) {
+	return getVkCredsCached(ctx, link, streamID, deviceID, vkAccountToken, captchaResultChan, getCaptchaMode, emitCaptchaRequest, emitLog)
 }
 
 func goDNSServersForPreset(preset string) []string {
