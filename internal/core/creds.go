@@ -246,6 +246,10 @@ func SetVkAnonPath(path string) {
 		vkAnonPathValue.Store("legacy")
 		return
 	}
+	if path == "ok" {
+		vkAnonPathValue.Store("ok")
+		return
+	}
 	vkAnonPathValue.Store("vkcalls")
 }
 
@@ -455,7 +459,7 @@ func fetchVkCredsSerialized(ctx context.Context, link string, streamID int, devi
 
 func fetchVkCreds(ctx context.Context, link string, streamID int, deviceID string, vkAccountToken string, captchaResultChan chan string, getCaptchaMode func() string, emitCaptchaRequest func(mode, redirectURI, sessionToken string), emitLog func(msg string)) (string, string, []string, error) {
 	if getVkAuthMode() == "account" {
-		return fetchAccountVkCreds(ctx, link, streamID, vkAccountToken)
+		return fetchAccountVkCreds(ctx, link, streamID, deviceID, vkAccountToken, captchaResultChan, getCaptchaMode, emitCaptchaRequest)
 	}
 
 	if time.Now().Unix() < globalCaptchaLockout.Load() {
@@ -1091,11 +1095,17 @@ func rotateCaptchaProfile() (*SavedProfile, error) {
 	}
 	p := getRandomProfile()
 	deviceJSON := captchaV2VariedDeviceJSON(captchaV2DeviceInfo)
-	return &SavedProfile{
+	sp := &SavedProfile{
 		Profile:    p,
 		DeviceJSON: deviceJSON,
 		BrowserFp:  fp,
-	}, nil
+	}
+	if data, err := json.Marshal(sp); err == nil {
+		_ = os.WriteFile(profileFile, data, 0o644)
+	}
+	_ = os.WriteFile(captchaBrowserFpFile, []byte(fp), 0o644)
+	log.Printf("[КАПЧА] captcha profile rotated (fp=%s...)", fp[:min(8, len(fp))])
+	return sp, nil
 }
 
 func solveCaptchaBySelectedMode(

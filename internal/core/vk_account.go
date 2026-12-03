@@ -11,14 +11,14 @@ import (
 	"net/http"
 	neturl "net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
 
-	tlsclient "github.com/bogdanfinn/tls-client"
+	chromedp "github.com/chromedp/chromedp"
+	network "github.com/chromedp/cdproto/network"
 )
 
 // ─── VK account (WebView-less OAuth implicit flow → long-lived access token) ───
@@ -30,7 +30,8 @@ const (
 	vkOAuthClientID     = "6287487" // Embedded app ID (must match VK app settings)
 	vkOAuthScopes       = "messages"
 	vkOAuthAPIVersion   = "5.199"
-	vkOAuthRedirectURI  = "https://oauth.vk.ru/blank.html"
+	vkOAuthRedirectURI  = "https://oauth.vk.com/blank.html"
+	vkOAuthState        = "wdtt"
 )
 
 // hashRe matches a bare VK call hash (alphanumeric, underscore, dash).
@@ -151,7 +152,7 @@ func SetPersistentVkAuthMode(mode string) error {
 	return saveVkAuthState(mode, getVkAnonPath())
 }
 
-// SetPersistentVkAnonPath stores the anon path persistently and applies it.
+// SetPersistentVkAnonPath stores the VK anon path persistently and applies it.
 func SetPersistentVkAnonPath(path string) error {
 	SetVkAnonPath(path)
 	return saveVkAuthState(getVkAuthMode(), path)
@@ -187,51 +188,6 @@ func ClearVkAccount() error {
 // ─── VK OAuth implicit flow (matches Android VkAuthActivity + VkOAuthClient) ───
 
 // oauthCallbackServer handles the OAuth implicit-flow callback.
-// extractTokenFromRedirect parses access_token and user_id from the VK
-// OAuth redirect URL fragment (e.g. https://oauth.vk.ru/blank.html#access_token=...&user_id=...).
-func extractTokenFromRedirect(redirectURL string) (accessToken, userID string, err error) {
-	fragment := redirectURL
-	if idx := strings.Index(fragment, "#"); idx >= 0 {
-		fragment = fragment[idx+1:]
-	}
-	params := strings.Split(fragment, "&")
-	for _, p := range params {
-		kv := strings.SplitN(p, "=", 2)
-		if len(kv) != 2 {
-			continue
-		}
-		key, val := kv[0], kv[1]
-		switch key {
-		case "access_token":
-			accessToken = val
-		case "user_id":
-			userID = val
-		}
-	}
-	if accessToken == "" {
-		return "", "", fmt.Errorf("access_token not found in redirect URL")
-	}
-	return accessToken, userID, nil
-}
-
-// openBrowser attempts to open the given URL in the default browser.
-func openBrowser(url string) error {
-	return exec.Command("xdg-open", url).Start()
-}
-
-// buildAuthorizeUrl builds the VK OAuth implicit-flow authorize URL
-// (same shape as Android VkOAuthClient.buildAuthorizeUrl()).
-func buildAuthorizeUrl() string {
-	return "https://oauth.vk.ru/authorize?" + neturl.Values{
-		"client_id":     {vkOAuthClientID},
-		"display":       {"mobile"},
-		"redirect_uri":  {vkOAuthRedirectURI},
-		"response_type": {"token"},
-		"scope":         {vkOAuthScopes},
-		"v":             {vkOAuthAPIVersion},
-	}.Encode()
-}
-
 // fetchUserProfile calls VK users.get with the access token to get user info
 // (mirrors Android VkOAuthClient.fetchUserProfile()).
 func fetchUserProfile(accessToken string) (userID string, displayName string, err error) {
@@ -281,48 +237,142 @@ func fetchUserProfile(accessToken string) (userID string, displayName string, er
 	return userID, name, nil
 }
 
-// LoginVkAccountOAuth performs VK OAuth implicit flow (no phone required).
-// It prints the authorize URL, opens the default browser when possible, then
-// reads the full redirect URL from stdin (user copies it from the browser's
-// address bar after VK redirects to oauth.vk.ru/blank.html).
-// The access_token in the fragment is used to fetch a user profile and is
-// persisted as the VK account token.
+// LoginVkAccountOAuth performs VK OAuth implicit flow via visible Chrome.
+// The user logs in to VK ID in Chrome, VK redirects to blank.html with
+// access_token in the fragment. Both the access token and browser cookies
+// (remixsid) are captured from the same Chrome session for account-mode
+// connections.
 func LoginVkAccountOAuth(ctx context.Context) (*vkAccount, error) {
-	log.Printf("[VK OAuth] Starting VK OAuth implicit flow")
+	log.Printf("[VK OAuth] Starting VK OAuth implicit flow (visible Chrome)")
 
-	authURL := buildAuthorizeUrl()
-	log.Printf("[VK OAuth] Authorize URL: %s", authURL)
-	fmt.Printf("\nОткройте в браузере:\n%s\n", authURL)
+	oauthURL := buildAuthorizeUrl()
+	log.Printf("[VK OAuth] OAuth URL: %s", oauthURL)
 
-	// Try to open the browser automatically (best effort).
-	_ = openBrowser(authURL)
+	opts := append(chromedp.DefaultExecAllocatorOptions[:],
+		chromedp.Flag("headless", false),
+		chromedp.Flag("disable-gpu", true),
+		chromedp.Flag("no-sandbox", true),
+		chromedp.Flag("disable-dev-shm-usage", true),
+		chromedp.Flag("disable-blink-features=AutomationControlled", true),
+		chromedp.Flag("disable-features=IsolateOrigins,site-per-process", true),
+		chromedp.Flag("no-first-run", true),
+		chromedp.Flag("no-default-browser-check", true),
+		chromedp.Flag("disable-background-timer-throttling", true),
+		chromedp.Flag("disable-backgrounding-occluded-windows", true),
+		chromedp.Flag("disable-renderer-backgrounding", true),
+		chromedp.Flag("remote-debugging-port", "0"),
+		chromedp.UserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"),
+		chromedp.WindowSize(1920, 1080),
+	)
 
-	fmt.Println("После авторизации скопируйте полную страницу перенаправления из адресной строки браузера")
-	fmt.Println("(должна начинаться с https://oauth.vk.ru/blank.html#access_token=...)")
-	fmt.Print("Вставьте URL здесь: ")
+	allocCtx, cancel := chromedp.NewExecAllocator(ctx, opts...)
+	defer cancel()
 
-	// Read the redirect URL from stdin.
-	var redirectURL string
-	if _, err := fmt.Scanln(&redirectURL); err != nil {
-		return nil, fmt.Errorf("failed to read redirect URL: %w", err)
+	brCtx, cancel := chromedp.NewContext(allocCtx)
+	defer cancel()
+
+	var accessToken, userIDFromFragment string
+	var cookies []*network.Cookie
+
+	if err := chromedp.Run(brCtx,
+		network.Enable(),
+		chromedp.Navigate(oauthURL),
+		chromedp.Sleep(5 * time.Second),
+		chromedp.ActionFunc(func(ctx context.Context) error {
+			// Wait up to 5 minutes for the redirect to blank.html with access_token
+			// VK ID login page requires manual user interaction, so allow ample time.
+			for i := 0; i < 300; i++ {
+				var url string
+				if err := chromedp.Location(&url).Do(ctx); err != nil {
+					time.Sleep(1 * time.Second)
+					continue
+				}
+				log.Printf("[VK OAuth] Current URL: %s", url)
+
+				// Check for VK error pages
+				var pageText string
+				chromedp.Text("body", &pageText).Do(ctx)
+				if strings.Contains(strings.ToLower(pageText), "unknown method") ||
+					strings.Contains(strings.ToLower(pageText), "error") {
+					return fmt.Errorf("VK OAuth error page detected: text=%q", pageText)
+				}
+
+				if strings.Contains(url, "blank.html") {
+					u, err := neturl.Parse(url)
+					if err != nil {
+						time.Sleep(1 * time.Second)
+						continue
+					}
+					fragment := u.Fragment
+					if fragment == "" {
+						time.Sleep(1 * time.Second)
+						continue
+					}
+					for _, part := range strings.Split(fragment, "&") {
+						kv := strings.SplitN(part, "=", 2)
+						if len(kv) == 2 {
+							switch kv[0] {
+							case "access_token":
+								accessToken = kv[1]
+							case "user_id":
+								userIDFromFragment = kv[1]
+							}
+						}
+					}
+					if accessToken != "" {
+						return nil
+					}
+				}
+				time.Sleep(1 * time.Second)
+			}
+			if accessToken == "" {
+				return fmt.Errorf("access_token not found in OAuth redirect fragment")
+			}
+			return nil
+		}),
+		chromedp.ActionFunc(func(ctx context.Context) error {
+			var err error
+			cookies, err = network.GetAllCookies().Do(ctx)
+			return err
+		}),
+	); err != nil {
+		return nil, fmt.Errorf("VK OAuth failed: %w", err)
 	}
-	redirectURL = strings.TrimSpace(redirectURL)
 
-	accessToken, userIDFromFragment, err := extractTokenFromRedirect(redirectURL)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse redirect URL: %w", err)
+	if accessToken == "" {
+		return nil, fmt.Errorf("failed to obtain access token from OAuth redirect")
 	}
 
-	log.Printf("[VK OAuth] Received access token, fetching user profile")
+	log.Printf("[VK OAuth] Received access token from fragment")
 
+	// Persist cookies (remixsid etc.) for WebView call joining.
+	var vkCookies []vkCookie
+	for _, c := range cookies {
+		vkCookies = append(vkCookies, vkCookie{
+			Name:     c.Name,
+			Value:    c.Value,
+			Domain:   c.Domain,
+			Path:     c.Path,
+			Secure:   c.Secure,
+			HTTPOnly: c.HTTPOnly,
+		})
+	}
+	if err := saveVkCookies(vkCookies); err != nil {
+		log.Printf("[VK OAuth] Warning: failed to persist cookies: %v", err)
+	} else {
+		log.Printf("[VK OAuth] Stored %d cookies", len(vkCookies))
+	}
+
+	// Fetch user profile from VK API.
+	log.Printf("[VK OAuth] Fetching user profile")
 	userID, displayName, err := fetchUserProfile(accessToken)
 	if err != nil {
-		// Fall back to the user_id returned by VK if profile fetch fails.
 		userID = userIDFromFragment
 		if userID == "" {
-			return nil, fmt.Errorf("failed to fetch VK user profile: %w", err)
+			userID = ""
+			displayName = "ID unknown"
 		}
-		displayName = "ID " + userID
+		log.Printf("[VK OAuth] Warning: failed to fetch VK user profile: %v", err)
 	}
 
 	acct := &vkAccount{
@@ -337,11 +387,26 @@ func LoginVkAccountOAuth(ctx context.Context) (*vkAccount, error) {
 	if err := saveVkAccount(acct); err != nil {
 		log.Printf("[VK OAuth] Warning: failed to persist token: %v", err)
 	}
+
 	SetVkAuthMode("account")
 	_ = saveVkAuthState("account", getVkAnonPath())
 
 	log.Printf("[VK OAuth] Authorization successful, user_id=%s (%s)", acct.UserID, displayName)
 	return acct, nil
+}
+
+// buildAuthorizeUrl builds the VK OAuth implicit-flow authorize URL
+// (same shape as Android VkOAuthClient.buildAuthorizeUrl()).
+func buildAuthorizeUrl() string {
+	return "https://oauth.vk.com/authorize?" + neturl.Values{
+		"client_id":     {vkOAuthClientID},
+		"display":       {"mobile"},
+		"redirect_uri":  {vkOAuthRedirectURI},
+		"response_type": {"token"},
+		"scope":         {vkOAuthScopes},
+		"state":         {vkOAuthState},
+		"v":             {vkOAuthAPIVersion},
+	}.Encode()
 }
 
 // ─── Turn creds injection (backwards compat for TURN_CREDS| protocol) ───
@@ -350,10 +415,6 @@ type turnCredsPayload struct {
 	User string   `json:"u"`
 	Pass string   `json:"p"`
 	URLs []string `json:"urls"`
-}
-
-type vkCredsFile struct {
-	Hashes map[string]turnCredsPayload `json:"hashes"`
 }
 
 const accountCredsLifetime = 9 * time.Minute
@@ -423,30 +484,6 @@ func invalidateInjectedTurnCreds(link string) {
 	injectedCredsMu.Unlock()
 }
 
-// LoadVkCredsFile loads account TURN credentials from a JSON file
-// ({"hashes": {"<link>": {"u":..,"p":..,"urls":[..]}}}) into the injected map.
-func LoadVkCredsFile(path string) error {
-	path = strings.TrimSpace(path)
-	if path == "" {
-		return nil
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	var file vkCredsFile
-	if err := json.Unmarshal(raw, &file); err != nil {
-		return err
-	}
-	count := 0
-	for link, payload := range file.Hashes {
-		injectTurnCreds(link, payload.User, payload.Pass, payload.URLs)
-		count++
-	}
-	log.Printf("[VK Auth] Loaded %d account TURN credential set(s) from file %s", count, path)
-	return nil
-}
-
 func drainTurnCredsResult() {
 	select {
 	case <-TurnCredsResultChan:
@@ -492,18 +529,44 @@ func HandleTurnCredsStdinLine(line string) {
 	log.Printf("[VK Auth] Account TURN creds received for link %s (urls=%d)", link, len(payload.URLs))
 }
 
-// requestAccountTurnCreds waits for account TURN credentials to be supplied
-// externally (via TURN_CREDS| on stdin/socket). Returns creds or an error
-// on cancellation/timeout.
-func requestAccountTurnCreds(ctx context.Context, link string, streamID int) (string, string, []string, error) {
+// fetchAccountVkCreds obtains TURN credentials in VK account mode.
+// Step 1: creates a real VK call via calls.start using the stored account token
+// (to validate the VK account session and obtain a call hash).
+// Step 2: checks for already-injected creds from stdin TURN_CREDS|.
+// Step 3: loads stored VK cookies and scrapes TURN creds from VK call page
+// via headless Chrome CDP (mirrors Android VkAuthWebViewManager flow).
+// Step 4: if no cookies, waits for TURN_CREDS| on stdin (Android-compatible
+// protocol). No OK.ru, no anonymous path fallback.
+func fetchAccountVkCreds(ctx context.Context, link string, streamID int, deviceID string, vkAccountToken string, captchaResultChan chan string, getCaptchaMode func() string, emitCaptchaRequest func(mode, redirectURI, sessionToken string)) (string, string, []string, error) {
 	link = strings.TrimSpace(link)
+
+	// Step 1: create a real VK call using the account token.
+	callHash, err := createVkCall(ctx, vkAccountToken)
+	if err != nil {
+		return "", "", nil, fmt.Errorf("calls.start failed: %w", err)
+	}
+	log.Printf("[STREAM %d] [VK Account] Created call hash=%s", streamID, callHash)
+
+	// Step 2: check for already-injected creds (from stdin TURN_CREDS|).
 	if u, p, urls, ok := getInjectedTurnCreds(link); ok {
+		log.Printf("[STREAM %d] [VK Account] Using injected TURN creds (urls=%d)", streamID, len(urls))
 		return u, p, urls, nil
 	}
 
-	drainTurnCredsResult()
-	log.Printf("[STREAM %d] [VK Auth] Waiting for account TURN creds (link=%s...)", streamID, shortLink(link))
+	// Step 3: load stored VK cookies (remixsid etc. from qwdtt login).
+	cookies := loadVkCookies()
+	if len(cookies) > 0 {
+		// Scrape TURN creds from VK call page via headless Chrome CDP.
+		result, err := scrapeVkTurnCreds(ctx, callHash, cookies)
+		if err != nil {
+			return "", "", nil, fmt.Errorf("VK WebView creds: %w", err)
+		}
+		return result.Username, result.Password, result.URLs, nil
+	}
 
+	// Step 4: wait for TURN_CREDS| supplied externally (stdin / control socket).
+	log.Printf("[STREAM %d] [VK Account] Waiting for account TURN creds (link=%s...)", streamID, shortLink(link))
+	drainTurnCredsResult()
 	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 
@@ -518,33 +581,14 @@ func requestAccountTurnCreds(ctx context.Context, link string, streamID int) (st
 		}
 		return payload.User, payload.Pass, turnURLsToAddresses(payload.URLs), nil
 	case <-waitCtx.Done():
-		return "", "", nil, fmt.Errorf("VK account auth timeout: %w", waitCtx.Err())
+		return "", "", nil, fmt.Errorf("VK account auth timeout: no TURN creds received within 5 minutes. " +
+			"Paste TURN_CREDS|<hash>|<base64 JSON> to stdin, or run qwdtt login to store cookies.")
 	}
-}
-
-// fetchAccountVkCreds obtains TURN credentials in VK account mode using the
-// stored VK account access token. It creates a real VK call via calls.start
-// (mirroring Android VkOAuthClient.createCalls()), extracts the call hash,
-// then runs the account-authenticated token chain (getTokenChain) on that hash.
-func fetchAccountVkCreds(ctx context.Context, link string, streamID int, vkAccountToken string) (string, string, []string, error) {
-	// Step 1: Create a real VK call using the account token, extract its hash.
-	callHash, err := createVkCall(ctx, vkAccountToken)
-	if err != nil {
-		return "", "", nil, err
-	}
-	log.Printf("[STREAM %d] [VK Account] Created call hash=%s", streamID, callHash)
-
-	// Step 2: Run the account-authenticated token chain on the created call hash.
-	creds := vkCredentialsList[0]
-	jar := tlsclient.NewCookieJar()
-	captchaResult := make(chan string, 1)
-
-	return getTokenChain(ctx, callHash, streamID, "", creds, jar, vkAccountToken, captchaResult, func() string { return "auto" }, func(mode, redirectURI, sessionToken string) {})
 }
 
 // createVkCall creates a VK conference via calls.start using the account access
 // token and returns the normalized invite hash (mirrors Android
-// VkOAuthClient.createCalls() → calls.start).
+// VkCallHashGenerator.startCall() → calls.start).
 func createVkCall(ctx context.Context, accessToken string) (string, error) {
 	u := neturl.URL{
 		Scheme: "https",
@@ -557,44 +601,76 @@ func createVkCall(ctx context.Context, accessToken string) (string, error) {
 	u.RawQuery = q.Encode()
 
 	client := &http.Client{Timeout: 20 * time.Second}
-	resp, err := client.Get(u.String())
-	if err != nil {
-		return "", fmt.Errorf("calls.start request failed: %w", err)
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", fmt.Errorf("calls.start read failed: %w", err)
-	}
 
-	var obj map[string]interface{}
-	if err := json.Unmarshal(body, &obj); err != nil {
-		return "", fmt.Errorf("calls.start parse failed: %w (body: %s)", err, string(body))
-	}
-
-	if errObj, hasErr := obj["error"].(map[string]interface{}); hasErr {
-		code := 0
-		if c, ok := errObj["error_code"].(float64); ok {
-			code = int(c)
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(time.Duration(attempt*500) * time.Millisecond):
+			}
 		}
-		msg, _ := errObj["error_msg"].(string)
-		return "", fmt.Errorf("calls.start error_code=%d: %s", code, msg)
+
+		resp, err := client.Get(u.String())
+		if err != nil {
+			lastErr = fmt.Errorf("calls.start request failed: %w", err)
+			log.Printf("[VK Account] calls.start attempt %d/3 failed: %v", attempt+1, lastErr)
+			continue
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			lastErr = fmt.Errorf("calls.start read failed: %w", err)
+			log.Printf("[VK Account] calls.start attempt %d/3 failed: %v", attempt+1, lastErr)
+			continue
+		}
+
+		var obj map[string]interface{}
+		if err := json.Unmarshal(body, &obj); err != nil {
+			lastErr = fmt.Errorf("calls.start parse failed: %w (body: %s)", err, string(body))
+			log.Printf("[VK Account] calls.start attempt %d/3 failed: %v", attempt+1, lastErr)
+			continue
+		}
+
+		if errObj, hasErr := obj["error"].(map[string]interface{}); hasErr {
+			code := 0
+			if c, ok := errObj["error_code"].(float64); ok {
+				code = int(c)
+			}
+			msg, _ := errObj["error_msg"].(string)
+			// Retry on VK internal server error (code 10) — transient.
+			if code == 10 {
+				lastErr = fmt.Errorf("calls.start error_code=%d: %s", code, msg)
+				log.Printf("[VK Account] calls.start attempt %d/3 error_code=%d: %s (retrying)", attempt+1, code, msg)
+				continue
+			}
+			return "", fmt.Errorf("calls.start error_code=%d: %s", code, msg)
+		}
+
+		respMap, ok := obj["response"].(map[string]interface{})
+		if !ok {
+			lastErr = fmt.Errorf("unexpected calls.start response: %s", string(body))
+			log.Printf("[VK Account] calls.start attempt %d/3 failed: %v", attempt+1, lastErr)
+			continue
+		}
+		joinLink, _ := respMap["join_link"].(string)
+		if joinLink == "" {
+			lastErr = fmt.Errorf("missing join_link in calls.start response: %s", string(body))
+			log.Printf("[VK Account] calls.start attempt %d/3 failed: %v", attempt+1, lastErr)
+			continue
+		}
+
+		hash := normalizeInviteHash(joinLink)
+		if hash == "" {
+			lastErr = fmt.Errorf("failed to normalize invite hash from: %s", joinLink)
+			log.Printf("[VK Account] calls.start attempt %d/3 failed: %v", attempt+1, lastErr)
+			continue
+		}
+		return hash, nil
 	}
 
-	respMap, ok := obj["response"].(map[string]interface{})
-	if !ok {
-		return "", fmt.Errorf("unexpected calls.start response: %s", string(body))
-	}
-	joinLink, _ := respMap["join_link"].(string)
-	if joinLink == "" {
-		return "", fmt.Errorf("missing join_link in calls.start response: %s", string(body))
-	}
-
-	hash := normalizeInviteHash(joinLink)
-	if hash == "" {
-		return "", fmt.Errorf("failed to normalize invite hash from: %s", joinLink)
-	}
-	return hash, nil
+	return "", fmt.Errorf("calls.start failed after 3 attempts: %w", lastErr)
 }
 
 // normalizeInviteHash extracts the call hash from a VK call join link

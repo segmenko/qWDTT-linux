@@ -113,20 +113,28 @@ Device ID Management:
   regenerate-id               Generate a new Device ID
 
 VK Auth:
-  login                             Authorize via VK OAuth (browser flow).
-                                        Prints an authorization URL to open in
-                                        your browser; paste the redirect URL
-                                        back after VK authorization. After
-                                        login, an access token is stored and
-                                        used automatically for account-mode
-                                        connections.
+  login                             Authorize via VK OAuth (visible Chrome).
+                                        Opens the VK authorize URL in visible
+                                        Chrome; you log in to VK ID, VK redirects
+                                        to blank.html with access_token in the
+                                        fragment. Both the access token and
+                                        browser cookies (remixsid) are captured
+                                        from the same Chrome session for
+                                        account-mode connections.
                                         Examples:
                                           qwdtt login
                                           qwdtt login --exit   (logout)
-  login --show                    Show stored VK auth state (mode, token, files)
-  login --exit                    Logout: clear stored VK account token and exit
+  login --show                    Show stored VK auth state (mode, token, files, cookies)
+  login --exit                    Logout: clear stored VK account token and cookies and exit
   connect --anon / --anonymus     Force the old anonymous VK auth (no account)
                                       Overrides account mode for this connection.
+  connect --turn-source ok        Skip the VK Calls API and obtain TURN
+                                      credentials via OK.ru instead.
+  connect (account mode)          Requires stored VK account token (qwdtt login).
+                                      Does calls.start with account token to validate
+                                      session, then opens headless Chrome to join
+                                      the VK call and scrapes TURN credentials from
+                                      network responses. No OK.ru, no stdin paste.
 
 General Commands:
   version                     Show version
@@ -144,10 +152,13 @@ Connect Flags:
                                custom:8.8.8.8:53,1.1.1.1:53
                                doh:https://dns.example.com/dns-query
   -captcha MODE               Captcha bypass mode (default: auto)
-                               Options: auto, rjs, wv
-                               auto - Go solver with WebView fallback
-                               rjs  - pure Go solver only
-                               wv   - external WebView solver (via CAPTCHA_SOLVE protocol)
+                                Options: auto, rjs, wv
+                                auto - Go solver with WebView fallback
+                                rjs  - pure Go solver only
+                                wv   - external WebView solver (via CAPTCHA_SOLVE protocol)
+  -turn-source SOURCE         TURN credentials source (default: vk)
+                                vk  - use VK Calls API for anonymous TURN creds
+                                ok  - skip VK Calls API, use OK.ru directly
   -auto-switch                Auto-switch to other profiles on failure
                                 (uses enabled profiles only)
   -timeout N                  Timeout for -auto-switch in seconds (default: 120)
@@ -166,9 +177,10 @@ Connect Flags:
                                  Only with -mode raw
   -transport TRANSPORT        Transport to TURN relay: udp or tcp (default: udp)
                                  Use tcp where UDP to the TURN relay is blocked
-  -log                        Show daemon log output in terminal in real-time
-  -toggle                     Stop running profile, or start if not running
-   -bl DOMAINS, --black-list   These domains go direct; everything else goes through tunnel
+   -log                        Show daemon log output in terminal in real-time
+   -toggle                     Stop running profile, or start if not running
+   -turn-source SOURCE         TURN creds source: vk (VK Calls API) or ok (OK.ru directly); default vk
+    -bl DOMAINS, --black-list   These domains go direct; everything else goes through tunnel
                                  Space-separated, e.g. -bl vk.ru yandex.ru (tun, socks, raw modes)
                                  Domains can also be passed as positional args after -bl
   -bl-file PATH, --black-list-file  Read domains from JSON file (bypassRoutes field). Can combine with -bl

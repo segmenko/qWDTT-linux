@@ -23,6 +23,8 @@ type SavedProfile struct {
 
 const profileFile = "vk_profile.json"
 
+const captchaBrowserFpFile = "captcha_browser_fp"
+
 func LoadProfileFromDisk() (*SavedProfile, error) {
 	data, err := os.ReadFile(profileFile)
 	if err != nil {
