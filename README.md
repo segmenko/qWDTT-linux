@@ -4,7 +4,7 @@
 [![GitHub stars](https://img.shields.io/github/stars/segmenko/qWDTT-linux?style=flat)](https://github.com/segmenko/qWDTT-linux/stargazers)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 
-**CLI VPN-клиент для Linux, использующий TURN-серверы VK.** Поддерживает подключения через WireGuard (TUN), Raw TUN и локальный SOCKS5-прокси.
+**CLI VPN-клиент для Linux, использующий TURN-серверы.** Поддерживает подключения через WireGuard (TUN), Raw TUN и локальный SOCKS5-прокси.
 
 qWDTT-linux помогает управлять VPN-профилями из терминала: подключаться вручную или автоматически переключаться между профилями, проверять доступность серверов, настраивать DNS и исключения из туннеля, а также импортировать и распространять профили.
 
@@ -500,7 +500,7 @@ mv     - move
 - `-workers N` - количество воркеров (кратно 9, default: 9)
 - `-mtu N` - MTU туннеля (default: 1280, max: 1500)
 - `-timeout N` - таймаут для auto-switch (default: 120)
-- `-hashes H1,H2` - переопределить VK-хеши профиля
+- `-hashes H1,H2` - переопределить хеши профиля
 - `-dns RESOLVER` - DNS resolver (default: yandex)
   - Опции: `yandex`, `cloudflare`, `google`
   - DoH: `doh-yandex`, `doh-cloudflare`, `doh-google`
@@ -522,7 +522,7 @@ mv     - move
 - `-transport TRANSPORT` - транспорт до TURN-relay: `udp` или `tcp` (default: udp). Использовать `tcp`, если UDP до TURN-relay блокируется
 - `-log` - выводить лог демона в терминал в реальном времени
 - `-bl` / `--black-list` - обход туннеля для указанных доменов/IP/CIDR: они идут напрямую, остальное — через туннель (режимы `tun`, `raw` и `socks`)
-  - Домены передаются через пробел после флага, например: `-bl vk.ru yandex.ru`; их также можно передать позиционными аргументами после `-bl`.
+  - Домены передаются через пробел после флага, например: `-bl example.com yandex.ru`; их также можно передать позиционными аргументами после `-bl`.
   - В режиме `socks` bypass работает на уровне SOCKS5-прокси: запросы к этим доменам/IP идут напрямую, не через туннель
 - `-bl-file PATH` / `--black-list-file` - прочитать домены из JSON-файла (поле `bypassRoutes`), можно комбинировать с `-bl`
   - Пример: `-bl-file ./qwdtt_bypass_sites.json`
@@ -541,14 +541,14 @@ mv     - move
 qwdtt bl list -file ./qwdtt_bypass_sites.json
 
 # Добавить домены/IP (при необходимости файл создастся)
-qwdtt bl add vk.ru yandex.ru -file ./qwdtt_bypass_sites.json
+qwdtt bl add example.com yandex.ru -file ./qwdtt_bypass_sites.json
 # -r: применить изменения на лету без переподключения
-qwdtt bl add vk.ru yandex.ru -file ./qwdtt_bypass_sites.json -r
+qwdtt bl add example.com yandex.ru -file ./qwdtt_bypass_sites.json -r
 
 # Удалить домены
-qwdtt bl remove vk.ru -file ./qwdtt_bypass_sites.json
+qwdtt bl remove example.com -file ./qwdtt_bypass_sites.json
 # -r: применить удаление на лету
-qwdtt bl remove vk.ru -file ./qwdtt_bypass_sites.json -r
+qwdtt bl remove example.com -file ./qwdtt_bypass_sites.json -r
 
 # Проверить, есть ли домены в файле
 qwdtt bl find yandex.ru -file ./qwdtt_bypass_sites.json
@@ -588,7 +588,7 @@ qwdtt bl unload -p socks-profile                      # для socks профи�
 
 - `-peer ADDR` - изменить адрес сервера (IP:PORT)
 - `-password PASS` - изменить пароль
-- `-hashes H1,H2` - изменить VK-хеши
+- `-hashes H1,H2` - изменить хеши
 - `-device-id ID` - изменить Device ID
 - `-listen ADDR` - изменить локальный UDP адрес (default: 127.0.0.1:9000)
  - `-priority N` - установить приоритет профиля (выше = раньше в auto-switch)
@@ -657,7 +657,7 @@ qwdtt://config?name=Имя&peer=IP:DTLSPort&hashes=hash1,hash2&workers=18&port=9
 Параметры:
 - `name` — имя профиля (обязательно для `qwdtt add <URL>`)
 - `peer` — адрес сервера в формате `IP:PORT` (обязательно)
-- `hashes` — VK хеши через запятую (один обязателен)
+- `hashes` — хеши через запятую (один обязателен)
 - `workers` — количество воркеров (по умолчанию 9)
 - `port` — локальный порт прослушивания (по умолчанию 9000)
 - `pass` — пароль (обязательно)
@@ -709,7 +709,7 @@ qwdtt://config?name=Имя&peer=IP:DTLSPort&hashes=hash1,hash2&workers=18&port=9
       "name": "FREELAND",
       "peer": "121.11.142.10:56000",
       "password": "P@ssw0rd",
-      "hashes": "vk_hash_1,vk_hash_2",
+      "hashes": "hash_1,hash_2",
       "workersPerHash": 16,
       "listenPort": 9000
     }
@@ -718,7 +718,7 @@ qwdtt://config?name=Имя&peer=IP:DTLSPort&hashes=hash1,hash2&workers=18&port=9
 ```
 
 Поддерживаются алиасы: `groupName` вместо `subscriptionName`, `servers` вместо `profiles`,
-`vkHashes` вместо `hashes`, `workersPerHash` вместо `workers`, `listenPort` вместо `port`,
+`workersPerHash` вместо `workers`, `listenPort` вместо `port`,
 `pass` вместо `password`. Ответ может быть JSON или Base64 с JSON внутри.
 
 ### Команды
