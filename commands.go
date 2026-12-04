@@ -30,7 +30,7 @@ import (
 	utls "github.com/bogdanfinn/utls"
 	"github.com/mdp/qrterminal"
 	"golang.org/x/net/idna"
-	"qwdtt/internal/core"
+	"github.com/qwdtt/qwdtt/internal/core"
 )
 
 // splitFlagsAndArgs separates command-line arguments into flag arguments and

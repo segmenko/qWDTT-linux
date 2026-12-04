@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"qwdtt/internal/core"
+	"github.com/qwdtt/qwdtt/internal/core"
 )
 
 // TestGetBlProtocolRoundTrip exercises the read-only GET_BL control command

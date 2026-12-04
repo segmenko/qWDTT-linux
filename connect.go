@@ -18,7 +18,7 @@ import (
 	"syscall"
 	"time"
 
-	"qwdtt/internal/core"
+	"github.com/qwdtt/qwdtt/internal/core"
 
 	"github.com/vishvananda/netlink"
 )

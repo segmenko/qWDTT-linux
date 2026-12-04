@@ -22,7 +22,7 @@ import (
 	"golang.zx2c4.com/wireguard/wgctrl"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 
-	"qwdtt/internal/core"
+	"github.com/qwdtt/qwdtt/internal/core"
 )
 
 const wgIface = "wg-qwdtt"

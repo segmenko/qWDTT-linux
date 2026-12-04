@@ -5,14 +5,21 @@
 jniLibs/
 app/src/main/jniLibs/
 
-# ===== Server binary =====
-server
+# ===== Build artifacts =====
+/qwdtt
+/bin/
+/dist/
+/coverage.out
+*.test
 
 # ===== Keystore / Secrets =====
 *.keystore
 *.jks
 *.key
 *.pem
+*.token
+*.db
+/privkey.pem
 
 # ===== IDE =====
 .idea/
@@ -27,12 +34,9 @@ server
 Thumbs.db
 Desktop.ini
 
-# ===== Vendored dependencies =====
-# The generic 'server' pattern above (line 9) unintentionally ignores
-# vendor/.../internal/server/ — re-include all vendored content
-!vendor/
-!vendor/**/
-!vendor/**/*
+# ===== Config =====
+/config.yaml
+/config.local.yaml
 
 # ===== Misc =====
 *.log
@@ -40,8 +44,6 @@ Desktop.ini
 *.bak
 msg.txt
 *.bat
-qwdtt-cli
-qwdtt
 todo
 qwdtt_bl.json
 test.sh

@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"qwdtt/internal/core"
+	"github.com/qwdtt/qwdtt/internal/core"
 )
 
 type CaptchaSocket struct {
