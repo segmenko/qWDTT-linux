@@ -80,6 +80,7 @@ func WorkerGroup(
 
 	credStreamID := groupID * 100
 	var creds *Credentials
+	var err error
 	for {
 		if ctx.Err() != nil {
 			return
@@ -92,7 +93,13 @@ func WorkerGroup(
 			case <-credsCtx.Done():
 			}
 		}()
-		user, pass, turnURLs, err := GetCreds(credsCtx, hash, credStreamID, deviceID, GetVkAccountToken(), captchaResultChan, getCaptchaMode, emitCaptchaRequest, emitLog)
+		var user, pass string
+		var turnURLs []string
+		if tp.Turnplus {
+			user, pass, turnURLs, err = GetTurnplusCreds(credsCtx)
+		} else {
+			user, pass, turnURLs, err = GetCreds(credsCtx, hash, credStreamID, deviceID, GetVkAccountToken(), captchaResultChan, getCaptchaMode, emitCaptchaRequest, emitLog)
+		}
 		credsCancel()
 		if err == nil {
 			creds = &Credentials{User: user, Pass: pass, TurnURLs: turnURLs, CacheStreamID: credStreamID}
@@ -143,10 +150,17 @@ func WorkerGroup(
 			return true
 		}
 
-		getStreamCache(credStreamID).invalidate(credStreamID)
 		refreshCtx, refreshCancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer refreshCancel()
-		u, p, urls, refreshErr := GetCreds(refreshCtx, hash, credStreamID, deviceID, GetVkAccountToken(), captchaResultChan, getCaptchaMode, emitCaptchaRequest, emitLog)
+		var u, p string
+		var urls []string
+		var refreshErr error
+		if tp.Turnplus {
+			u, p, urls, refreshErr = GetTurnplusCreds(refreshCtx)
+		} else {
+			getStreamCache(credStreamID).invalidate(credStreamID)
+			u, p, urls, refreshErr = GetCreds(refreshCtx, hash, credStreamID, deviceID, GetVkAccountToken(), captchaResultChan, getCaptchaMode, emitCaptchaRequest, emitLog)
+		}
 		if refreshErr != nil {
 			log.Printf("[TURN] Не удалось обновить креды после %s: %v", reason, refreshErr)
 			return false
@@ -362,6 +376,12 @@ type TurnParams struct {
 	// UDP до TURN-relay блокируется. В raw-режиме peer — это UDP-адрес сервера
 	// (RawPort), а Transport лишь меняет, как клиент соединяется с TURN-relay.
 	Transport string
+
+	// TURNPLUS shared credential source. When enabled, workers obtain TURN
+	// credentials from the TURNPLUS pool instead of the VK/OK chain.
+	Turnplus         bool
+	TurnplusCredsURL string
+	TurnplusToken    string
 }
 
 // Credentials — учетные данные TURN

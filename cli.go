@@ -128,13 +128,20 @@ VK Auth:
   login --exit                    Logout: clear stored VK account token and cookies and exit
   connect --anon / --anonymus     Force the old anonymous VK auth (no account)
                                       Overrides account mode for this connection.
-  connect --turn-source ok        Skip the VK Calls API and obtain TURN
-                                      credentials via OK.ru instead.
   connect (account mode)          Requires stored VK account token (qwdtt login).
                                       Does calls.start with account token to validate
                                       session, then opens headless Chrome to join
                                       the VK call and scrapes TURN credentials from
                                       network responses. No OK.ru, no stdin paste.
+  connect --turnplus              Use TURNPLUS shared credentials instead of VK/OK.
+                                      Configure with: qwdtt turnplus set-url <URL>
+                                      and qwdtt turnplus set-token <TOKEN>.
+
+TURNPLUS:
+  turnplus set-url <URL>          Set TURNPLUS credentials endpoint URL
+  turnplus set-token <TOKEN>      Set TURNPLUS bearer token (stored 0600)
+  turnplus show                   Show TURNPLUS configuration and pool status
+  turnplus clear                  Clear TURNPLUS configuration and pool
 
 General Commands:
   version                     Show version
@@ -158,7 +165,8 @@ Connect Flags:
                                 wv   - external WebView solver (via CAPTCHA_SOLVE protocol)
   -turn-source SOURCE         TURN credentials source (default: vk)
                                 vk  - use VK Calls API for anonymous TURN creds
-                                ok  - skip VK Calls API, use OK.ru directly
+  -turnplus                   Use TURNPLUS shared credentials instead of VK/OK.
+                                Configure with: qwdtt turnplus set-url/set-token
   -auto-switch                Auto-switch to other profiles on failure
                                 (uses enabled profiles only)
   -timeout N                  Timeout for -auto-switch in seconds (default: 120)
@@ -179,7 +187,6 @@ Connect Flags:
                                  Use tcp where UDP to the TURN relay is blocked
    -log                        Show daemon log output in terminal in real-time
    -toggle                     Stop running profile, or start if not running
-   -turn-source SOURCE         TURN creds source: vk (VK Calls API) or ok (OK.ru directly); default vk
     -bl DOMAINS, --black-list   These domains go direct; everything else goes through tunnel
                                  Space-separated, e.g. -bl vk.ru yandex.ru (tun, socks, raw modes)
                                  Domains can also be passed as positional args after -bl
@@ -284,6 +291,8 @@ func main() {
 		connectCmd()
 	case "login":
 		loginCmd()
+	case "turnplus":
+		turnplusCmd()
 	case "disconnect", "discon":
 		disconnectCmd()
 	case "switch", "sw":

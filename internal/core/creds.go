@@ -59,7 +59,6 @@ const (
 	vkCallsFailureVKAPI   vkCallsFailureKind = "vk_api"
 	vkCallsFailureCaptcha vkCallsFailureKind = "captcha"
 	vkCallsFailureCall    vkCallsFailureKind = "call_unavailable"
-	vkCallsFailureOKCDN   vkCallsFailureKind = "okcdn_api"
 	vkCallsFailureParse   vkCallsFailureKind = "parse"
 )
 
@@ -123,21 +122,6 @@ type vkCallsVKAPIError struct {
 func (e *vkCallsVKAPIError) Error() string {
 	if e == nil {
 		return "VK API error"
-	}
-	if e.Message == "" {
-		return fmt.Sprintf("error_code=%d", e.Code)
-	}
-	return fmt.Sprintf("error_code=%d %s", e.Code, e.Message)
-}
-
-type vkCallsOKAPIError struct {
-	Code    int
-	Message string
-}
-
-func (e *vkCallsOKAPIError) Error() string {
-	if e == nil {
-		return "OK CDN API error"
 	}
 	if e.Message == "" {
 		return fmt.Sprintf("error_code=%d", e.Code)
@@ -659,49 +643,31 @@ func getVKCredsViaVKCallsPath(ctx context.Context, link string, streamID int) (s
 	}
 	log.Printf("[STREAM %d] [VKCalls] step3 OK, OK anonymToken (%d chars)", streamID, len(okAnonymToken))
 
-	// Step 4: auth.anonymLogin (OK.ru)
-	okDeviceID := uuid.New().String()
-	step4 := "step4 auth.anonymLogin"
-	step4URL := "https://calls.okcdn.ru/fb.do?session_data=" +
-		neturl.QueryEscape(fmt.Sprintf(
-			`{"version":2,"device_id":"%s","client_version":"1.0.1"}`, okDeviceID,
-		)) +
-		"&method=auth.anonymLogin&format=JSON&application_key=CGMMEJLGDIHBABABA"
+	// Step 4: joinConversationByLink → TURN creds (VK Calls path)
+	step4 := "step4 vchat.joinConversationByLink"
+	step4URL := fmt.Sprintf(
+		"https://calls.okcdn.ru/fb.do?joinLink=%s&isVideo=false&protocolVersion=5&anonymToken=%s&method=vchat.joinConversationByLink&format=JSON",
+		link, okAnonymToken,
+	)
 	resp4, err := doRequest(step4, step4URL)
 	if err != nil {
 		return "", "", nil, err
 	}
-	sessionKey, err := extractVKCallsStr(resp4, "session_key")
-	if err != nil {
-		return "", "", nil, newVKCallsFailure(step4, vkCallsFailureParse, fmt.Errorf("parse session_key: %w (resp: %s)", err, truncateVKCallsResp(resp4)))
-	}
-	log.Printf("[STREAM %d] [VKCalls] step4 OK, OK session_key (%d chars)", streamID, len(sessionKey))
-
-	// Step 5: joinConversationByLink → TURN creds
-	step5 := "step5 vchat.joinConversationByLink"
-	step5URL := fmt.Sprintf(
-		"https://calls.okcdn.ru/fb.do?joinLink=%s&isVideo=false&protocolVersion=5&anonymToken=%s&method=vchat.joinConversationByLink&format=JSON&application_key=CGMMEJLGDIHBABABA&session_key=%s",
-		link, okAnonymToken, sessionKey,
-	)
-	resp5, err := doRequest(step5, step5URL)
-	if err != nil {
-		return "", "", nil, err
-	}
-	if okErr := vkCallsOKError(resp5); okErr != nil {
-		return "", "", nil, newVKCallsFailure(step5, vkCallsFailureOKCDN, fmt.Errorf("%w (resp: %s)", okErr, truncateVKCallsResp(resp5)))
+	if apiErr := vkCallsAPIError(resp4); apiErr != nil {
+		return "", "", nil, newVKCallsFailure(step4, vkCallsAPIErrorKind(apiErr), apiErr)
 	}
 
-	user, err := extractVKCallsStr(resp5, "turn_server", "username")
+	user, err := extractVKCallsStr(resp4, "turn_server", "username")
 	if err != nil {
-		return "", "", nil, newVKCallsFailure(step5, vkCallsFailureParse, fmt.Errorf("parse username: %w (resp: %s)", err, truncateVKCallsResp(resp5)))
+		return "", "", nil, newVKCallsFailure(step4, vkCallsFailureParse, fmt.Errorf("parse username: %w (resp: %s)", err, truncateVKCallsResp(resp4)))
 	}
-	pass, err := extractVKCallsStr(resp5, "turn_server", "credential")
+	pass, err := extractVKCallsStr(resp4, "turn_server", "credential")
 	if err != nil {
-		return "", "", nil, newVKCallsFailure(step5, vkCallsFailureParse, fmt.Errorf("parse credential: %w", err))
+		return "", "", nil, newVKCallsFailure(step4, vkCallsFailureParse, fmt.Errorf("parse credential: %w", err))
 	}
-	addrs := parseVKCallsTURNAddresses(resp5)
+	addrs := parseVKCallsTURNAddresses(resp4)
 	if len(addrs) == 0 {
-		return "", "", nil, newVKCallsFailure(step5, vkCallsFailureParse, fmt.Errorf("turn_server.urls empty"))
+		return "", "", nil, newVKCallsFailure(step4, vkCallsFailureParse, fmt.Errorf("turn_server.urls empty"))
 	}
 
 	log.Printf("[STREAM %d] [VKCalls] SUCCESS, TURN urls=%d", streamID, len(addrs))
@@ -784,15 +750,6 @@ func vkCallsAPIError(resp map[string]interface{}) error {
 		return parseVkCaptchaError(errObj)
 	}
 	return &vkCallsVKAPIError{Code: int(code), Message: msg}
-}
-
-func vkCallsOKError(resp map[string]interface{}) error {
-	code, ok := resp["error_code"].(float64)
-	if !ok || code == 0 {
-		return nil
-	}
-	msg, _ := resp["error_msg"].(string)
-	return &vkCallsOKAPIError{Code: int(code), Message: msg}
 }
 
 func truncateVKCallsLog(s string, n int) string {
@@ -1017,22 +974,8 @@ func getTokenChain(ctx context.Context, link string, streamID int, deviceID stri
 
 	vkDelayRandom(100, 150)
 
-	// Step 4: OK.ru anonymLogin
-	sessionData := fmt.Sprintf(`{"version":2,"device_id":"%s","client_version":"1.0.1"}`, uuid.New())
-	data = fmt.Sprintf("session_data=%s&method=auth.anonymLogin&format=JSON&application_key=CGMMEJLGDIHBABABA", neturl.QueryEscape(sessionData))
-	resp, err = doRequest(data, "https://calls.okcdn.ru/fb.do")
-	if err != nil {
-		return "", "", nil, err
-	}
-	token3, ok := resp["session_key"].(string)
-	if !ok {
-		return "", "", nil, fmt.Errorf("missing session_key in response: %v", resp)
-	}
-
-	vkDelayRandom(100, 150)
-
-	// Step 5: joinConversationByLink → TURN creds
-	data = fmt.Sprintf("joinLink=%s&isVideo=false&protocolVersion=5&capabilities=2F7F&anonymToken=%s&method=vchat.joinConversationByLink&format=JSON&application_key=CGMMEJLGDIHBABABA&session_key=%s", link, token2, token3)
+	// Step 4: joinConversationByLink → TURN creds (legacy path)
+	data = fmt.Sprintf("joinLink=%s&isVideo=false&protocolVersion=5&capabilities=2F7F&anonymToken=%s&method=vchat.joinConversationByLink&format=JSON", link, token2)
 	resp, err = doRequest(data, "https://calls.okcdn.ru/fb.do")
 	if err != nil {
 		return "", "", nil, err

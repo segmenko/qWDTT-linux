@@ -41,6 +41,14 @@ type Config struct {
 	// When non-empty and VKAuthMode == "account", the token chain skips
 	// get_anonym_token and uses this user token directly.
 	VKAccountToken string
+
+	// TURNPLUS shared credential source. When enabled, workers obtain TURN
+	// credentials from the TURNPLUS pool (fetched from TurnplusCredsURL with
+	// TurnplusToken) instead of the VK/OK credential chain. Credentials are
+	// shared by all workers of the connection.
+	Turnplus         bool
+	TurnplusCredsURL string
+	TurnplusToken    string
 }
 
 type EventType string
@@ -230,6 +238,11 @@ func (c *Core) Start() (<-chan Event, error) {
 		NoDTLS:    c.cfg.NoDTLS || c.cfg.RawMode,
 		RawMode:   c.cfg.RawMode,
 		Transport: c.cfg.Transport,
+
+		// TURNPLUS shared credential source
+		Turnplus:         c.cfg.Turnplus,
+		TurnplusCredsURL: c.cfg.TurnplusCredsURL,
+		TurnplusToken:    c.cfg.TurnplusToken,
 	}
 
 	// В raw-режиме нет UDP loopback (обычно 127.0.0.1:9000 для WireGuard)

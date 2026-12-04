@@ -168,7 +168,8 @@ func connectCmd() {
 	transport := fs.String("transport", "udp", "Transport to TURN relay: udp or tcp (default udp). Use tcp where UDP is blocked")
 	vkAnon := fs.Bool("anon", false, "Force anonymous VK auth (skip account login); alias: --anonymus")
 	fs.BoolVar(vkAnon, "anonymus", false, "Alias for --anon")
-	turnSource := fs.String("turn-source", "vk", "TURN creds source: vk (VK Calls API) or ok (OK.ru directly); default vk")
+	turnSource := fs.String("turn-source", "vk", "TURN creds source: vk (VK Calls API); default vk")
+	turnplus := fs.Bool("turnplus", false, "Use TURNPLUS shared credentials (requires qwdtt turnplus set-url/set-token)")
 	logFlag := fs.Bool("log", false, "Показывать лог демона в терминале в реальном времени")
 	autoStop := fs.Bool("toggle", false, "Stop running profile, or start if not running")
 	blackList := fs.String("black-list", "", "Black-list domains: these go direct (rest through tunnel). Space-separated. TUN mode only")
@@ -650,7 +651,7 @@ func connectCmd() {
 				success, wasResume, fatalErr := tryConnectProfile(
 					currentProfile,
 					*workers, *mtu, *hashes, *dns, *captcha, *timeout,
-					*autoSwitch, *mode, *socksPort, *socksUser, *socksPass, *socksBindAddr, *socksListen, *rawPort, *transport, *vkAnon, *turnSource,
+					*autoSwitch, *mode, *socksPort, *socksUser, *socksPass, *socksBindAddr, *socksListen, *rawPort, *transport, *vkAnon, *turnSource, *turnplus,
 					sigCh, stopCh, cs.SolveChan(), sw.get(),
 					splitCfg,
 					false,        // shouldSetActive: handled in connectCmd for non-autoswitch
@@ -714,6 +715,7 @@ func tryConnectProfile(
 	transport string,
 	anon bool,
 	turnSource string,
+	turnplus bool,
 	sigCh chan os.Signal,
 	stopCh chan struct{},
 	captchaCh <-chan string,
@@ -746,9 +748,6 @@ func tryConnectProfile(
 	if anon {
 		vkAuthMode = "anonymous"
 	}
-	if turnSource == "ok" {
-		vkAnonPath = "ok"
-	}
 	core.SetVkAuthMode(vkAuthMode)
 	core.SetVkAnonPath(vkAnonPath)
 
@@ -772,6 +771,11 @@ func tryConnectProfile(
 		RawMode:     mode == "raw",
 		RawPort:     strconv.Itoa(rawPort),
 		Transport:   transport,
+
+		// TURNPLUS shared credentials
+		Turnplus:         turnplus,
+		TurnplusCredsURL: "",
+		TurnplusToken:    "",
 	}
 
 	// Use profile-level workers if the CLI value is still the default and

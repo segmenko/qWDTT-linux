@@ -4378,3 +4378,68 @@ func loginCmd() {
 	fmt.Println("  Use qwdtt connect --anon to force the anonymous path.")
 }
 
+func turnplusCmd() {
+	fs := flag.NewFlagSet("turnplus", flag.ExitOnError)
+	flagArgs, names := splitFlagsAndArgs(fs, os.Args[2:])
+	fs.Parse(flagArgs)
+
+	if len(names) == 0 {
+		fmt.Fprintf(os.Stderr, "Usage: qwdtt turnplus <set-url|set-token|show|clear> [value]\n")
+		os.Exit(1)
+	}
+
+	sub := names[0]
+	switch sub {
+	case "set-url":
+		if len(names) < 2 {
+			fmt.Fprintf(os.Stderr, "Usage: qwdtt turnplus set-url <https://creds.example.com/turnplus>\n")
+			os.Exit(1)
+		}
+		if err := core.SetTurnplusConfig(names[1]); err != nil {
+			log.Fatalf("[ERROR] Не удалось сохранить TURNPLUS URL: %v", err)
+		}
+		fmt.Printf("[OK] TURNPLUS creds URL сохранён: %s\n", names[1])
+
+	case "set-token":
+		if len(names) < 2 {
+			fmt.Fprintf(os.Stderr, "Usage: qwdtt turnplus set-token <bearer-token>\n")
+			os.Exit(1)
+		}
+		if err := core.SetTurnplusToken(names[1]); err != nil {
+			log.Fatalf("[ERROR] Не удалось сохранить TURNPLUS токен: %v", err)
+		}
+		fmt.Printf("[OK] TURNPLUS токен сохранён (%d символов)\n", len(names[1]))
+
+	case "show":
+		configured, tokenSet, poolUsable, urls, expiresIn := core.GetTurnplusPoolStatus()
+		fmt.Println("TURNPLUS state:")
+		fmt.Printf("  configured: %v\n", configured)
+		fmt.Printf("  token set: %v\n", tokenSet)
+		fmt.Printf("  pool usable: %v\n", poolUsable)
+		if urls > 0 {
+			fmt.Printf("  pool URLs: %d\n", urls)
+		}
+		if expiresIn != "" {
+			fmt.Printf("  pool expires in: %s\n", expiresIn)
+		}
+		if !configured {
+			fmt.Println("  Run: qwdtt turnplus set-url <URL>")
+		}
+		if !tokenSet {
+			fmt.Println("  Run: qwdtt turnplus set-token <TOKEN>")
+		}
+
+	case "clear":
+		configPath, tokenPath, poolPath := core.TurnplusPaths()
+		for _, p := range []string{configPath, tokenPath, poolPath} {
+			_ = os.Remove(p)
+		}
+		fmt.Println("[OK] TURNPLUS состояние очищено")
+
+	default:
+		fmt.Fprintf(os.Stderr, "Unknown turnplus subcommand: %s\n", sub)
+		fmt.Fprintf(os.Stderr, "Usage: qwdtt turnplus <set-url|set-token|show|clear> [value]\n")
+		os.Exit(1)
+	}
+}
+
