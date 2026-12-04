@@ -33,7 +33,7 @@
             src = ./.;
             vendorHash = null;
 
-            subPackages = [ "." ];
+            subPackages = [ "cmd/qwdtt" ];
             ldflags = [ "-s" "-w" ];
 
             meta = with lib; {

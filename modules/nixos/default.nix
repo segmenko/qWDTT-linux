@@ -18,7 +18,7 @@ let
     src = ./../..;
     vendorHash = null;
 
-    subPackages = [ "." ];
+    subPackages = [ "cmd/qwdtt" ];
     ldflags = [ "-s" "-w" ];
 
     postInstall = ''

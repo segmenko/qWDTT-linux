@@ -5,20 +5,11 @@ github.com/MakeNowJust/heredoc/v2
 ## explicit; go 1.22
 github.com/andybalholm/brotli
 github.com/andybalholm/brotli/matchfinder
-# github.com/bdandy/go-errors v1.2.2
-## explicit; go 1.13
-github.com/bdandy/go-errors
-# github.com/bdandy/go-socks4 v1.2.3
-## explicit; go 1.13
-github.com/bdandy/go-socks4
 # github.com/bogdanfinn/fhttp v0.6.8
 ## explicit; go 1.24.1
 github.com/bogdanfinn/fhttp
-github.com/bogdanfinn/fhttp/cookiejar
-github.com/bogdanfinn/fhttp/http2
 github.com/bogdanfinn/fhttp/http2/hpack
 github.com/bogdanfinn/fhttp/httptrace
-github.com/bogdanfinn/fhttp/httputil
 github.com/bogdanfinn/fhttp/internal
 github.com/bogdanfinn/fhttp/internal/nettrace
 # github.com/bogdanfinn/quic-go-utls v1.0.9-utls
@@ -41,11 +32,6 @@ github.com/bogdanfinn/quic-go-utls/qlog
 github.com/bogdanfinn/quic-go-utls/qlogwriter
 github.com/bogdanfinn/quic-go-utls/qlogwriter/jsontext
 github.com/bogdanfinn/quic-go-utls/quicvarint
-# github.com/bogdanfinn/tls-client v1.14.0
-## explicit; go 1.24.1
-github.com/bogdanfinn/tls-client
-github.com/bogdanfinn/tls-client/bandwidth
-github.com/bogdanfinn/tls-client/profiles
 # github.com/bogdanfinn/utls v1.7.7-barnius
 ## explicit; go 1.24
 github.com/bogdanfinn/utls
@@ -60,12 +46,6 @@ github.com/bogdanfinn/utls/internal/quicvarint
 github.com/bogdanfinn/utls/internal/quicvarint/protocol
 github.com/bogdanfinn/utls/internal/tls12
 github.com/bogdanfinn/utls/internal/tls13
-# github.com/bogdanfinn/websocket v1.5.5-barnius
-## explicit; go 1.24.1
-github.com/bogdanfinn/websocket
-# github.com/cbeuw/connutil v1.0.1
-## explicit; go 1.25
-github.com/cbeuw/connutil
 # github.com/go-ini/ini v1.67.0
 ## explicit
 github.com/go-ini/ini
@@ -91,9 +71,6 @@ github.com/google/nftables/expr
 github.com/google/nftables/internal/parseexprfunc
 github.com/google/nftables/userdata
 github.com/google/nftables/xt
-# github.com/google/uuid v1.6.0
-## explicit
-github.com/google/uuid
 # github.com/kardianos/osext v0.0.0-20190222173326-2bc1f35cddc0
 ## explicit
 github.com/kardianos/osext
@@ -107,6 +84,10 @@ github.com/klauspost/compress/internal/le
 github.com/klauspost/compress/internal/snapref
 github.com/klauspost/compress/zstd
 github.com/klauspost/compress/zstd/internal/xxhash
+# github.com/magefile/mage v1.17.2
+## explicit; go 1.18
+github.com/magefile/mage/mg
+github.com/magefile/mage/sh
 # github.com/mdlayher/genetlink v1.3.2
 ## explicit; go 1.18
 github.com/mdlayher/genetlink
@@ -136,7 +117,6 @@ github.com/pion/dtls/v3/pkg/crypto/clientcertificate
 github.com/pion/dtls/v3/pkg/crypto/elliptic
 github.com/pion/dtls/v3/pkg/crypto/hash
 github.com/pion/dtls/v3/pkg/crypto/prf
-github.com/pion/dtls/v3/pkg/crypto/selfsign
 github.com/pion/dtls/v3/pkg/crypto/signature
 github.com/pion/dtls/v3/pkg/crypto/signaturehash
 github.com/pion/dtls/v3/pkg/net
@@ -176,16 +156,9 @@ github.com/pion/turn/v5/internal/server
 # github.com/quic-go/qpack v0.6.0
 ## explicit; go 1.24
 github.com/quic-go/qpack
-# github.com/santhosh-tekuri/jsonschema/v6 v6.0.2
-## explicit; go 1.21
-github.com/santhosh-tekuri/jsonschema/v6
-github.com/santhosh-tekuri/jsonschema/v6/kind
 # github.com/sevlyar/go-daemon v0.1.7
 ## explicit; go 1.13
 github.com/sevlyar/go-daemon
-# github.com/tam7t/hpkp v0.0.0-20160821193359-2b70b4024ed5
-## explicit
-github.com/tam7t/hpkp
 # github.com/things-go/go-socks5 v0.0.5
 ## explicit; go 1.18
 github.com/things-go/go-socks5
@@ -204,9 +177,6 @@ github.com/windtf/wireproxy
 # github.com/wlynxg/anet v0.0.5
 ## explicit; go 1.20
 github.com/wlynxg/anet
-# go.yaml.in/yaml/v3 v3.0.4
-## explicit; go 1.16
-go.yaml.in/yaml/v3
 # golang.org/x/crypto v0.52.0
 ## explicit; go 1.25.0
 golang.org/x/crypto/blake2s
@@ -226,18 +196,13 @@ golang.org/x/net/bpf
 golang.org/x/net/dns/dnsmessage
 golang.org/x/net/http/httpguts
 golang.org/x/net/http/httpproxy
-golang.org/x/net/http2
 golang.org/x/net/http2/hpack
 golang.org/x/net/icmp
 golang.org/x/net/idna
-golang.org/x/net/internal/httpcommon
-golang.org/x/net/internal/httpsfv
 golang.org/x/net/internal/iana
 golang.org/x/net/internal/socket
-golang.org/x/net/internal/socks
 golang.org/x/net/ipv4
 golang.org/x/net/ipv6
-golang.org/x/net/proxy
 # golang.org/x/sync v0.20.0
 ## explicit; go 1.25.0
 golang.org/x/sync/errgroup
@@ -248,22 +213,6 @@ golang.org/x/sys/unix
 golang.org/x/sys/windows
 # golang.org/x/text v0.37.0
 ## explicit; go 1.25.0
-golang.org/x/text/encoding
-golang.org/x/text/encoding/internal
-golang.org/x/text/encoding/internal/identifier
-golang.org/x/text/encoding/korean
-golang.org/x/text/feature/plural
-golang.org/x/text/internal
-golang.org/x/text/internal/catmsg
-golang.org/x/text/internal/format
-golang.org/x/text/internal/language
-golang.org/x/text/internal/language/compact
-golang.org/x/text/internal/number
-golang.org/x/text/internal/stringset
-golang.org/x/text/internal/tag
-golang.org/x/text/language
-golang.org/x/text/message
-golang.org/x/text/message/catalog
 golang.org/x/text/secure/bidirule
 golang.org/x/text/transform
 golang.org/x/text/unicode/bidi

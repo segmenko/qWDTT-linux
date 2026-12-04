@@ -1,12 +1,10 @@
 package main
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"os"
 
-	"github.com/qwdtt/qwdtt/config"
 	"github.com/qwdtt/qwdtt/registry"
 )
 
@@ -15,11 +13,6 @@ const version = "1.1.9"
 var usage = `qWDTT-linux v%s - VPN client via VK TURN servers
 
 Usage:  qwdtt [OPTIONS] COMMAND
-
-Config commands:
-  check <file>        Validate a YAML configuration file
-  schema              Print the JSON Schema for configuration
-  schema <kind> <type> Print the JSON Schema for a module (transport|inbound <type>)
 ` + usageTail
 
 func main() {
@@ -42,33 +35,6 @@ func run(args []string, stdout, stderr io.Writer, modules *registry.Modules) err
 	case "version", "--version":
 		_, err := fmt.Fprintf(stdout, "qWDTT-linux v%s\n", version)
 		return err
-	case "check":
-		if len(args) < 2 {
-			return errors.New("usage: qwdtt check <file>")
-		}
-		file, err := os.Open(args[1])
-		if err != nil {
-			return err
-		}
-		defer file.Close()
-		if err := config.Check(file, modules); err != nil {
-			return fmt.Errorf("%s: %w", args[1], err)
-		}
-		return nil
-	case "schema":
-		if len(args) == 1 {
-			_, err := stdout.Write(config.Schema())
-			return err
-		}
-		if len(args) == 3 {
-			schema, err := config.ModuleSchema(modules, args[1], args[2])
-			if err != nil {
-				return err
-			}
-			_, err = fmt.Fprintln(stdout, string(schema))
-			return err
-		}
-		return errors.New("usage: qwdtt schema [<transport|inbound> <type>]")
 	case "add":
 		return cmdAdd(args[1:], stdout)
 	case "edit":

@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/qwdtt/qwdtt/internal/core"
+	corenet "github.com/qwdtt/qwdtt/internal/core/net"
 	"github.com/qwdtt/qwdtt/internal/daemon"
 )
 
@@ -19,7 +19,7 @@ type CaptchaSocket struct {
 	listener net.Listener
 	solveCh  chan string
 	closed   bool
-	router   atomic.Pointer[core.Router]
+	router   atomic.Pointer[corenet.Router]
 }
 
 func NewCaptchaSocket(profile string) *CaptchaSocket {
@@ -29,7 +29,7 @@ func NewCaptchaSocket(profile string) *CaptchaSocket {
 	}
 }
 
-func (cs *CaptchaSocket) SetRouter(r *core.Router) {
+func (cs *CaptchaSocket) SetRouter(r *corenet.Router) {
 	cs.router.Store(r)
 }
 

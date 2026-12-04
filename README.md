@@ -286,7 +286,7 @@ cp completions/qwdtt.fish ~/.config/fish/completions/
 Минимальная версия Go — **1.26**.
 
 ```bash
-### Установить Go (если ещё не установлен)
+### Установить Go (ещё не установлен)
 # Для x86_64:
 wget https://go.dev/dl/go1.26.0.linux-amd64.tar.gz
 
@@ -301,10 +301,10 @@ git clone https://github.com/segmenko/qWDTT-linux
 cd qWDTT-linux
 
 # Для x86_64:
-go build -trimpath -ldflags="-s -w"
+go build -trimpath -ldflags="-s -w" -o qwdtt ./cmd/qwdtt
 
 # Для arm64 (ARM64):
-GOARCH=arm64 go build -trimpath -ldflags="-s -w"
+GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o qwdtt ./cmd/qwdtt
 
 ## Опционально: переместить в /usr/local/bin для доступа без полного пути
 # sudo mv qwdtt /usr/local/bin/
@@ -316,7 +316,13 @@ sudo setcap cap_net_admin+eip qwdtt
 **Кросс-сборка для arm64 на x86_64 машине** (зависимости используют cgo):
 
 ```bash
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w"
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o qwdtt ./cmd/qwdtt
+```
+
+**Кросс-сборка для arm64 на x86_64 машине** (зависимости используют cgo):
+
+```bash
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o qwdtt ./cmd/qwdtt
 ```
 
 ## Использование
