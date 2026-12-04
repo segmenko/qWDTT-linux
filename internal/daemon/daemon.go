@@ -37,7 +37,8 @@ func SocketPath(profile string) string {
 	return filepath.Join(PidFilesDir(), "qwdtt-"+profile+".sock")
 }
 
-func logFilePath(profile string) string {
+// LogFilePath returns the path to the log file for a profile.
+func LogFilePath(profile string) string {
 	return filepath.Join(PidFilesDir(), "qwdtt-"+profile+".log")
 }
 
@@ -90,7 +91,7 @@ func (dm *DaemonManager) Start() (*os.Process, bool, error) {
 	dm.daemonCtx = &daemon.Context{
 		PidFileName: pidFilePath(dm.daemonProfileName()),
 		PidFilePerm: 0o644,
-		LogFileName: logFilePath(dm.daemonProfileName()),
+		LogFileName: LogFilePath(dm.daemonProfileName()),
 		LogFilePerm: 0o644,
 		WorkDir:     "/",
 		Umask:       022,
