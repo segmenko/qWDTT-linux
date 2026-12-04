@@ -111,6 +111,11 @@ func writeSplitCfg(profile string, bl, blFile string, appliedDomains []string, s
 	return os.WriteFile(splitCfgPath(profile), data, 0o644)
 }
 
+// WriteSplitCfg is the exported version of writeSplitCfg.
+func WriteSplitCfg(profile string, bl, blFile string, appliedDomains []string, splitRoutes []string) error {
+	return writeSplitCfg(profile, bl, blFile, appliedDomains, splitRoutes)
+}
+
 func blFileMtime(path string) int64 {
 	if path == "" {
 		return 0
@@ -150,6 +155,11 @@ func readSplitCfgFull(profile string) (bl, blFile string, splitRoutes []string, 
 
 func removeSplitCfg(profile string) {
 	_ = os.Remove(splitCfgPath(profile))
+}
+
+// RemoveSplitCfg removes the per-profile state file.
+func RemoveSplitCfg(profile string) {
+	removeSplitCfg(profile)
 }
 
 func stateFileMtime(profile string) int64 {

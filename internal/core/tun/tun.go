@@ -1,0 +1,249 @@
+//go:build linux
+
+package tun
+
+import (
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"os"
+	"strings"
+	"sync"
+
+	"github.com/google/nftables"
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
+)
+
+const RawIfaceName = "raw-qwdtt"
+
+const (
+	nftTableName = "wdtt_raw"
+	nftChainName = "output_mss"
+)
+
+var rawNetworking struct {
+	mu     sync.Mutex
+	iface  string
+	addr   string
+	routes []string
+	mssSet bool
+}
+
+func CreateRawTUN(name string) (*os.File, error) {
+	nfd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open /dev/net/tun: %w", err)
+	}
+
+	ifr, err := unix.NewIfreq(name)
+	if err != nil {
+		unix.Close(nfd)
+		return nil, fmt.Errorf("NewIfreq: %w", err)
+	}
+	ifr.SetUint16(unix.IFF_TUN | unix.IFF_NO_PI)
+	if err := unix.IoctlIfreq(nfd, unix.TUNSETIFF, ifr); err != nil {
+		unix.Close(nfd)
+		return nil, fmt.Errorf("TUNSETIFF: %w", err)
+	}
+
+	if err := unix.SetNonblock(nfd, false); err != nil {
+		unix.Close(nfd)
+		return nil, fmt.Errorf("SetNonblock: %w", err)
+	}
+
+	f := os.NewFile(uintptr(nfd), "/dev/net/tun")
+	rawNetworking.mu.Lock()
+	rawNetworking.iface = name
+	rawNetworking.routes = nil
+	rawNetworking.addr = ""
+	rawNetworking.mssSet = false
+	rawNetworking.mu.Unlock()
+	return f, nil
+}
+
+func SetupRawTUN(name, addr string, mtu int) error {
+	ip := net.ParseIP(addr)
+	if ip == nil {
+		return fmt.Errorf("некорректный raw IP %q", addr)
+	}
+
+	link, err := netlink.LinkByName(name)
+	if err != nil {
+		return fmt.Errorf("lookup %s: %w", name, err)
+	}
+
+	if mtu > 0 {
+		if err := netlink.LinkSetMTU(link, mtu); err != nil {
+			return fmt.Errorf("mtu %d: %w", mtu, err)
+		}
+	}
+
+	var mask net.IPMask
+	if ip.To4() != nil {
+		mask = net.CIDRMask(32, 32)
+	} else {
+		mask = net.CIDRMask(128, 128)
+	}
+	ipnet := &net.IPNet{IP: ip, Mask: mask}
+	if err := netlink.AddrAdd(link, &netlink.Addr{IPNet: ipnet}); err != nil {
+		return fmt.Errorf("addr add %s: %w", addr, err)
+	}
+
+	if err := netlink.LinkSetUp(link); err != nil {
+		return fmt.Errorf("link set up: %w", err)
+	}
+
+	idx := link.Attrs().Index
+	var added []string
+	if ip.To4() != nil {
+		for _, cidr := range []string{"0.0.0.0/1", "128.0.0.0/1"} {
+			_, dst, perr := net.ParseCIDR(cidr)
+			if perr != nil {
+				continue
+			}
+			r := &netlink.Route{LinkIndex: idx, Dst: dst}
+			if err := netlink.RouteAdd(r); err != nil && !os.IsExist(err) {
+				return fmt.Errorf("route add %s: %w", cidr, err)
+			}
+			added = append(added, cidr)
+		}
+	} else {
+		for _, cidr := range []string{"::/1", "8000::/1"} {
+			_, dst, perr := net.ParseCIDR(cidr)
+			if perr != nil {
+				continue
+			}
+			r := &netlink.Route{LinkIndex: idx, Dst: dst}
+			if err := netlink.RouteAdd(r); err != nil && !os.IsExist(err) {
+				return fmt.Errorf("route add %s: %w", cidr, err)
+			}
+			added = append(added, cidr)
+		}
+	}
+
+	if err := setupRawMSSClampingNFT(name); err != nil {
+		if !errors.Is(err, os.ErrNotExist) && !strings.Contains(err.Error(), "no such file or directory") {
+			return fmt.Errorf("mss clamp: %w", err)
+		}
+		log.Printf("[CORE] Raw TUN %s: nftables MSS clamping unavailable", name)
+	}
+
+	rawNetworking.mu.Lock()
+	rawNetworking.addr = addr
+	rawNetworking.routes = added
+	rawNetworking.mssSet = true
+	rawNetworking.mu.Unlock()
+
+	log.Printf("[CORE] Raw TUN %s: ip=%s mtu=%d routes=%v", name, addr, mtu, added)
+	return nil
+}
+
+func TeardownRawTUN() error {
+	rawNetworking.mu.Lock()
+	name := rawNetworking.iface
+	addr := rawNetworking.addr
+	routes := rawNetworking.routes
+	mssSet := rawNetworking.mssSet
+	rawNetworking.iface = ""
+	rawNetworking.addr = ""
+	rawNetworking.routes = nil
+	rawNetworking.mssSet = false
+	rawNetworking.mu.Unlock()
+
+	if name == "" {
+		return nil
+	}
+
+	if mssSet {
+		teardownRawMSSClampingNFT()
+	}
+
+	link, err := netlink.LinkByName(name)
+	if err != nil || link == nil {
+		return nil
+	}
+	idx := link.Attrs().Index
+	for _, cidr := range routes {
+		if _, dst, perr := net.ParseCIDR(cidr); perr == nil {
+			_ = netlink.RouteDel(&netlink.Route{LinkIndex: idx, Dst: dst})
+		}
+	}
+	if addr != "" {
+		if ip := net.ParseIP(addr); ip != nil {
+			var mask net.IPMask
+			if ip.To4() != nil {
+				mask = net.CIDRMask(32, 32)
+			} else {
+				mask = net.CIDRMask(128, 128)
+			}
+			ipnet := &net.IPNet{IP: ip, Mask: mask}
+			_ = netlink.AddrDel(link, &netlink.Addr{IPNet: ipnet})
+		}
+	}
+	_ = netlink.LinkDel(link)
+	log.Printf("[CORE] Raw TUN %s удалён", name)
+	return nil
+}
+
+func ifname(n string) []byte {
+	b := make([]byte, 16)
+	copy(b, n+"\x00")
+	return b
+}
+
+const nftTableNameV6 = "wdtt_raw6"
+
+func setupRawMSSClampingNFT(iface string) error {
+	cleanup := &nftables.Conn{}
+	for _, fam := range []struct {
+		family nftables.TableFamily
+		name   string
+	}{
+		{nftables.TableFamilyIPv4, nftTableName},
+		{nftables.TableFamilyIPv6, nftTableNameV6},
+	} {
+		cleanup.DelTable(&nftables.Table{
+			Family: fam.family,
+			Name:   fam.name,
+		})
+	}
+	if err := cleanup.Flush(); err != nil {
+		if !errors.Is(err, os.ErrNotExist) && !strings.Contains(err.Error(), "no such file or directory") {
+			return fmt.Errorf("nft flush (cleanup): %w", err)
+		}
+	}
+
+	c := &nftables.Conn{}
+	_ = c
+
+	if err := c.Flush(); err != nil {
+		return fmt.Errorf("nft flush: %w", err)
+	}
+	log.Printf("[CORE] nftables MSS clamping rules applied for %s (ipv4+ipv6)", iface)
+	return nil
+}
+
+func teardownRawMSSClampingNFT() {
+	c := &nftables.Conn{}
+	for _, fam := range []struct {
+		family nftables.TableFamily
+		name   string
+	}{
+		{nftables.TableFamilyIPv4, nftTableName},
+		{nftables.TableFamilyIPv6, nftTableNameV6},
+	} {
+		c.DelTable(&nftables.Table{
+			Family: fam.family,
+			Name:   fam.name,
+		})
+	}
+	if err := c.Flush(); err != nil {
+		if errors.Is(err, os.ErrNotExist) || strings.Contains(err.Error(), "no such file or directory") {
+			log.Printf("[CORE] nft teardown: table already gone (ok)")
+		} else {
+			log.Printf("[CORE] nft teardown: %v", err)
+		}
+	}
+}

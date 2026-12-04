@@ -1,0 +1,42 @@
+//go:build linux
+
+package bypass
+
+import (
+	"net"
+	"os"
+
+	"github.com/vishvananda/netlink"
+)
+
+// ClearBypassRoutes deletes the given CIDR routes from the kernel routing table.
+func ClearBypassRoutes(cidrs []string) error {
+	var lastErr error
+	for _, cidr := range cidrs {
+		ipnet, ok := parseRouteDst(cidr)
+		if !ok {
+			continue
+		}
+		if err := netlink.RouteDel(&netlink.Route{Dst: ipnet}); err != nil {
+			if !os.IsNotExist(err) {
+				lastErr = err
+			}
+		}
+	}
+	return lastErr
+}
+
+func parseRouteDst(s string) (*net.IPNet, bool) {
+	_, ipnet, err := net.ParseCIDR(s)
+	if err == nil {
+		return ipnet, true
+	}
+	ip := net.ParseIP(s)
+	if ip == nil {
+		return nil, false
+	}
+	if ip.To4() != nil {
+		return &net.IPNet{IP: ip, Mask: net.CIDRMask(32, 32)}, true
+	}
+	return &net.IPNet{IP: ip, Mask: net.CIDRMask(128, 128)}, true
+}

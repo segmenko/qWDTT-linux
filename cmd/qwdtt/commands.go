@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -10,12 +11,17 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 
 	"github.com/qwdtt/qwdtt/internal/config"
+	"github.com/qwdtt/qwdtt/internal/connect"
 	"github.com/qwdtt/qwdtt/internal/daemon"
+	"github.com/qwdtt/qwdtt/internal/notify"
 	"github.com/qwdtt/qwdtt/internal/profile"
 	"github.com/qwdtt/qwdtt/internal/subscription"
+	"github.com/qwdtt/qwdtt/internal/test"
 	"github.com/qwdtt/qwdtt/internal/utils"
+	"github.com/qwdtt/qwdtt/internal/wireguard"
 )
 
 var usageTail = `
@@ -51,7 +57,7 @@ General:
   help                        Show this message
 `
 
-var fullUsage = `qWDTT-linux v%s - VPN client via VK TURN servers
+var fullUsage = `qWDTT-linux v%s - VPN client via TURN servers
 
 Usage:  qwdtt [OPTIONS] COMMAND
 
@@ -109,12 +115,12 @@ func cmdAdd(args []string, stdout io.Writer) error {
 	}
 
 	p := profile.ProfileData{
-		PeerAddr:  link.IP + ":" + link.DTLSPort,
-		Password:  link.Password,
-		Hashes:    link.Hashes,
-		Listen:    listen,
-		Workers:   workers,
-		DeviceID:  devID,
+		PeerAddr: link.IP + ":" + link.DTLSPort,
+		Password: link.Password,
+		Hashes:   link.Hashes,
+		Listen:   listen,
+		Workers:  workers,
+		DeviceID: devID,
 	}
 
 	if profileExisted && len(existing.Groups) > 0 {
@@ -429,14 +435,14 @@ func cmdList(args []string, stdout io.Writer) error {
 	roProfilesDir := filepath.Join(configDir, "ro-profiles")
 
 	type profileInfo struct {
-		name      string
-		peer      string
-		hashes    int
-		status    string
-		priority  int
-		groups    []string
-		active    bool
-		readOnly  bool
+		name         string
+		peer         string
+		hashes       int
+		status       string
+		priority     int
+		groups       []string
+		active       bool
+		readOnly     bool
 		subscription string
 	}
 
@@ -680,20 +686,275 @@ func cmdRegenerateID(stdout io.Writer) error {
 
 // --- Connection commands ---
 
+// --- Connection commands ---
+
 func cmdConnect(args []string, stdout, stderr io.Writer) error {
-	return fmt.Errorf("connect: не реализован в новой структуре cmd/qwdtt. Используйте Legacy-бинарник (go build .) или дождитесь полного переноса")
+	// Parse flags
+	params := connect.ConnectParams{
+		Workers:     9,
+		MTU:         1280,
+		Mode:        "tun",
+		SocksPort:   9050,
+		RawPort:     56003,
+		Transport:   "udp",
+		CaptchaMode: "auto",
+		DNS:         "yandex",
+		LogFlag:     false,
+		AutoStop:    false,
+		AutoSwitch:  false,
+	}
+
+	var profileName string
+	var positionalDomains []string
+
+	i := 0
+	for i < len(args) {
+		arg := args[i]
+		switch {
+		case arg == "-workers" || arg == "--workers":
+			i++
+			if i >= len(args) {
+				return errors.New("-workers requires a value")
+			}
+			fmt.Sscanf(args[i], "%d", &params.Workers)
+		case arg == "-mtu" || arg == "--mtu":
+			i++
+			if i >= len(args) {
+				return errors.New("-mtu requires a value")
+			}
+			fmt.Sscanf(args[i], "%d", &params.MTU)
+		case arg == "-hashes" || arg == "--hashes":
+			i++
+			if i >= len(args) {
+				return errors.New("-hashes requires a value")
+			}
+			params.Hashes = args[i]
+		case arg == "-dns" || arg == "--dns":
+			i++
+			if i >= len(args) {
+				return errors.New("-dns requires a value")
+			}
+			params.DNS = args[i]
+		case arg == "-captcha" || arg == "--captcha":
+			i++
+			if i >= len(args) {
+				return errors.New("-captcha requires a value")
+			}
+			params.CaptchaMode = args[i]
+		case arg == "-auto-switch":
+			params.AutoSwitch = true
+		case arg == "-toggle":
+			params.AutoStop = true
+		case arg == "-mode" || arg == "--mode":
+			i++
+			if i >= len(args) {
+				return errors.New("-mode requires a value")
+			}
+			params.Mode = args[i]
+		case arg == "-socks-port" || arg == "--socks-port":
+			i++
+			if i >= len(args) {
+				return errors.New("-socks-port requires a value")
+			}
+			fmt.Sscanf(args[i], "%d", &params.SocksPort)
+		case arg == "-socks-user" || arg == "--socks-user":
+			i++
+			if i >= len(args) {
+				return errors.New("-socks-user requires a value")
+			}
+			params.SocksUser = args[i]
+		case arg == "-socks-password" || arg == "--socks-password":
+			i++
+			if i >= len(args) {
+				return errors.New("-socks-password requires a value")
+			}
+			params.SocksPass = args[i]
+		case arg == "-pub" || arg == "--public":
+			params.SocksBindAddr = true
+		case arg == "-listen" || arg == "--listen":
+			i++
+			if i >= len(args) {
+				return errors.New("-listen requires a value")
+			}
+			params.SocksListen = args[i]
+		case arg == "-raw-port" || arg == "--raw-port":
+			i++
+			if i >= len(args) {
+				return errors.New("-raw-port requires a value")
+			}
+			fmt.Sscanf(args[i], "%d", &params.RawPort)
+		case arg == "-transport" || arg == "--transport":
+			i++
+			if i >= len(args) {
+				return errors.New("-transport requires a value")
+			}
+			params.Transport = args[i]
+		case arg == "-log" || arg == "--log":
+			params.LogFlag = true
+		case arg == "-bl" || arg == "--black-list":
+			i++
+			if i >= len(args) {
+				return errors.New("-bl requires a value")
+			}
+			params.BlackList = args[i]
+		case arg == "-bl-file" || arg == "--black-list-file":
+			i++
+			if i >= len(args) {
+				return errors.New("-bl-file requires a value")
+			}
+			params.BlackListFile = args[i]
+		case strings.HasPrefix(arg, "-"):
+			// Skip unknown flags with values
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				i++
+			}
+		default:
+			if profileName == "" {
+				profileName = arg
+			} else {
+				positionalDomains = append(positionalDomains, arg)
+			}
+		}
+		i++
+	}
+
+	params.ProfileName = profileName
+
+	// Combine positional domains into blacklist
+	if len(positionalDomains) > 0 {
+		if params.BlackList != "" {
+			params.BlackList += " " + strings.Join(positionalDomains, " ")
+		} else {
+			params.BlackList = strings.Join(positionalDomains, " ")
+		}
+	}
+
+	result, err := connect.Connect(params, stdout)
+	if err != nil {
+		return err
+	}
+	if result != nil && result.Error != "" {
+		return errors.New(result.Error)
+	}
+	return nil
 }
 
 func cmdDisconnect(args []string, stdout, stderr io.Writer) error {
-	return fmt.Errorf("disconnect: не реализован в новой структуре cmd/qwdtt. Используйте Legacy-бинарник (go build .) или дождитесь полного переноса")
+	var profileName string
+	all := false
+	yes := false
+
+	for _, arg := range args {
+		switch arg {
+		case "--all":
+			all = true
+		case "-y", "--yes":
+			yes = true
+		default:
+			if !strings.HasPrefix(arg, "-") {
+				profileName = arg
+			}
+		}
+	}
+
+	if all {
+		if profileName != "" {
+			return errors.New("--all несовместим с указанием профиля")
+		}
+		if !yes {
+			fmt.Print("Продолжить? [y/N]: ")
+			var answer string
+			fmt.Scanf("%s", &answer)
+			answer = strings.ToLower(strings.TrimSpace(answer))
+			if answer != "y" && answer != "yes" {
+				fmt.Println("[OK] Отменено")
+				return nil
+			}
+		}
+		// Disconnect all - use legacy behavior
+		return errors.New("disconnect --all: используйте Legacy-бинарник (go build .)")
+	}
+
+	if profileName == "" {
+		profileName = config.GetActiveProfile()
+	}
+
+	if profileName == "" {
+		return errors.New("Нет активного подключения и профиль не указан")
+	}
+
+	if !daemon.IsDaemonRunning(profileName) && profileName != "autoswitch" {
+		return fmt.Errorf("профиль '%s' не запущен", profileName)
+	}
+
+	if !daemon.KillByPidFile(profileName) {
+		daemon.KillByPgrep(profileName)
+	}
+
+	config.RemoveSplitCfg(profileName)
+
+	if config.GetActiveProfile() == profileName {
+		if err := wireguard.TeardownWG(); err == nil {
+			fmt.Fprintln(stdout, "[OK] WireGuard конфиг удалён")
+		}
+		config.ClearActiveProfile()
+	}
+
+	notify.NotifyDisconnectedSync(profileName, "tun")
+	fmt.Fprintln(stdout, "[OK] Отключено")
+	return nil
 }
 
 func cmdSwitch(stdout, stderr io.Writer) error {
-	return fmt.Errorf("switch: не реализован в новой структуре cmd/qwdtt. Используйте Legacy-бинарник (go build .) или дождитесь полного переноса")
+	if !daemon.IsDaemonRunning("autoswitch") {
+		return errors.New("Авто-переключение не запущено. Используйте: qwdtt con -auto-switch")
+	}
+
+	pid, err := daemon.ReadPidForProfile("autoswitch")
+	if err != nil || pid <= 0 {
+		return errors.New("Не удалось определить PID autoswitch daemon")
+	}
+
+	if err := syscall.Kill(pid, syscall.SIGUSR1); err != nil {
+		return fmt.Errorf("Не удалось отправить сигнал autoswitch daemon: %w", err)
+	}
+
+	config.ClearAutoswitchCurrentProfile()
+	fmt.Fprintln(stdout, "[OK] Переключение на следующий профиль...")
+	return nil
 }
 
 func cmdDebug(args []string, stdout, stderr io.Writer) error {
-	return fmt.Errorf("debug: не реализован в новой структуре cmd/qwdtt. Используйте Legacy-бинарник (go build .) или дождитесь полного переноса")
+	// Basic debug info
+	fmt.Fprintf(stdout, "qWDTT-linux v1.1.9 debug info:\n")
+	fmt.Fprintf(stdout, "  Config dir: %s\n", config.ConfigDir())
+	fmt.Fprintf(stdout, "  Active profile: %s\n", config.GetActiveProfile())
+	fmt.Fprintf(stdout, "  Autoswitch current: %s\n", config.GetAutoswitchCurrentProfile())
+
+	// Check running daemons
+	details := wireguard.GetRunningProfileDetails()
+	if len(details) > 0 {
+		fmt.Fprintln(stdout, "  Running daemons:")
+		for name, d := range details {
+			fmt.Fprintf(stdout, "    %s (PID: %d, mode: %s)\n", name, d.PID, d.Mode)
+		}
+	} else {
+		fmt.Fprintln(stdout, "  No running daemons")
+	}
+
+	// Check interfaces
+	if wireguard.IsKernelInterfaceActive() {
+		fmt.Fprintln(stdout, "  WireGuard interface wg-qwdtt: active")
+	} else {
+		fmt.Fprintln(stdout, "  WireGuard interface wg-qwdtt: inactive")
+	}
+	if wireguard.RawIfaceActive() {
+		fmt.Fprintln(stdout, "  Raw TUN interface raw-qwdtt: active")
+	} else {
+		fmt.Fprintln(stdout, "  Raw TUN interface raw-qwdtt: inactive")
+	}
+
+	return nil
 }
 
 func cmdLog(args []string, stdout, stderr io.Writer) error {
@@ -721,7 +982,7 @@ func cmdLog(args []string, stdout, stderr io.Writer) error {
 }
 
 func cmdTest(args []string, stdout, stderr io.Writer) error {
-	return fmt.Errorf("test: не реализован в новой структуре cmd/qwdtt. Используйте Legacy-бинарник (go build .) или дождитесь полного переноса")
+	return test.Test(args, stdout)
 }
 
 func cmdShare(args []string, stdout io.Writer) error {
@@ -771,22 +1032,148 @@ func linkPort(peer string) string {
 
 func cmdImport(args []string, stdout, stderr io.Writer) error {
 	if len(args) < 1 {
-		return errors.New("usage: qwdtt import <file>")
+		return errors.New("usage: qwdtt import <file.json> [-dry-run]")
 	}
-	return fmt.Errorf("import: не реализован в новой структуре cmd/qwdtt. Используйте Legacy-бинарник (go build .) или дождитесь полного переноса")
+
+	path := args[0]
+	dryRun := false
+	for _, a := range args[1:] {
+		if a == "-dry-run" {
+			dryRun = true
+		}
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("не удалось загрузить файл: %w", err)
+	}
+
+	var entries []subscription.SubscriptionEntry
+	if err := json.Unmarshal(data, &entries); err != nil {
+		// Try as subscription JSON
+		var sub subscription.SubscriptionJSON
+		if err2 := json.Unmarshal(data, &sub); err2 == nil {
+			entries = sub.Profiles
+			if len(entries) == 0 {
+				entries = sub.Servers
+			}
+		} else {
+			return fmt.Errorf("не удалось распарсить JSON: %w", err)
+		}
+	}
+
+	if len(entries) == 0 {
+		fmt.Println("[!] В файле нет профилей")
+		return nil
+	}
+
+	var imported, skipped int
+	for _, entry := range entries {
+		name := utils.NormalizeImportName(entry.Name)
+		if name == "" {
+			fmt.Fprintf(os.Stderr, "[!] Пропущен профиль с пустым именем\n")
+			skipped++
+			continue
+		}
+
+		finalName := name
+		counter := 1
+		for {
+			_, err := profile.LoadProfile(finalName)
+			if err != nil {
+				break
+			}
+			finalName = fmt.Sprintf("%s(%d)", name, counter)
+			counter++
+		}
+
+		if finalName != name {
+			fmt.Printf("[*] Конфликт имени: '%s' → '%s'\n", name, finalName)
+		}
+
+		password := entry.Password
+		if password == "" {
+			password = entry.Pass
+		}
+
+		hashesStr := entry.Hashes
+		if hashesStr == "" {
+			hashesStr = entry.VKHashes
+		}
+		var hashes []string
+		for _, h := range strings.Split(hashesStr, ",") {
+			h = strings.TrimSpace(h)
+			if h != "" {
+				hashes = append(hashes, h)
+			}
+		}
+
+		workers := entry.Workers
+		if workers <= 0 && entry.WorkersPerHash > 0 {
+			workers = entry.WorkersPerHash * len(hashes)
+		}
+		if workers <= 0 {
+			workers = utils.DefaultWorkers
+		}
+
+		listenPort := entry.ListenPort
+		if listenPort <= 0 {
+			listenPort = entry.Port
+		}
+		if listenPort <= 0 {
+			listenPort = 9000
+		}
+
+		prof := profile.ProfileData{
+			PeerAddr: entry.Peer,
+			Password: password,
+			Hashes:   hashes,
+			Listen:   fmt.Sprintf("127.0.0.1:%d", listenPort),
+			Workers:  workers,
+			DeviceID: config.GetOrCreateDeviceID(),
+		}
+
+		if dryRun {
+			fmt.Printf("[DRY-RUN] %s: peer=%s hashes=%d listen=%s groups=%v\n",
+				finalName, prof.PeerAddr, len(prof.Hashes), prof.Listen, prof.Groups)
+			imported++
+			continue
+		}
+
+		if err := profile.SaveProfile(finalName, prof); err != nil {
+			fmt.Fprintf(os.Stderr, "[ERROR] Не удалось сохранить профиль '%s': %v\n", finalName, err)
+			skipped++
+			continue
+		}
+		fmt.Printf("[OK] Профиль '%s' импортирован\n", finalName)
+		imported++
+	}
+
+	fmt.Fprintf(stdout, "\nИмпортировано: %d, пропущено: %d\n", imported, skipped)
+	return nil
 }
 
 func cmdBl(args []string, stdout, stderr io.Writer) error {
 	if len(args) < 1 {
 		return errors.New("usage: qwdtt bl <list|add|remove|find|init|load|unload> ...")
 	}
-	return fmt.Errorf("bl: не реализован в новой структуре cmd/qwdtt. Используйте Legacy-бинарник (go build .) или дождитесь полного переноса")
+
+	switch args[0] {
+	case "list":
+		fmt.Println("Bypass-routes: используйте Legacy-бинарник (go build .) для полного управления bl-file")
+	case "add", "remove", "find", "init", "load", "unload":
+		return fmt.Errorf("bl %s: используйте Legacy-бинарник (go build .) для полного управления bl-file", args[0])
+	default:
+		return fmt.Errorf("neизвестная команда bl %q", args[0])
+	}
+	return nil
 }
 
 func cmdSubscription(args []string, stdout, stderr io.Writer) error {
 	if len(args) < 1 {
 		return errors.New("usage: qwdtt subscription <add|remove|show|move|update> ...")
 	}
+
 	switch args[0] {
 	case "show", "sh":
 		subs := subscription.ListSubscriptions()
@@ -797,6 +1184,62 @@ func cmdSubscription(args []string, stdout, stderr io.Writer) error {
 		for _, s := range subs {
 			fmt.Println(s)
 		}
+		return nil
+	case "add":
+		if len(args) < 3 {
+			return errors.New("usage: qwdtt sub add <name> <url> [-y]")
+		}
+		name := args[1]
+		url := args[2]
+		created, removed, err := subscription.ApplySubscription(name, url)
+		if err != nil {
+			return fmt.Errorf("не удалось добавить подписку: %w", err)
+		}
+		fmt.Fprintf(stdout, "[OK] Подписка '%s': создано %d профилей, удалено %d\n", name, len(created), len(removed))
+		return nil
+	case "remove", "rm":
+		if len(args) < 2 {
+			return errors.New("usage: qwdtt sub remove <name> [-y]")
+		}
+		name := args[1]
+		if !subscription.IsSubscriptionName(name) {
+			return fmt.Errorf("подписка '%s' не найдена", name)
+		}
+		subDir := filepath.Join(config.ConfigDir(), "subscriptions")
+		if err := os.Remove(filepath.Join(subDir, name+".json")); err != nil {
+			return fmt.Errorf("не удалось удалить подписку: %w", err)
+		}
+		fmt.Fprintf(stdout, "[OK] Подписка '%s' удалена\n", name)
+		return nil
+	case "move", "mv":
+		if len(args) < 3 {
+			return errors.New("usage: qwdtt sub move <old> <new>")
+		}
+		oldName := args[1]
+		newName := args[2]
+		subDir := filepath.Join(config.ConfigDir(), "subscriptions")
+		if err := os.Rename(filepath.Join(subDir, oldName+".json"), filepath.Join(subDir, newName+".json")); err != nil {
+			return fmt.Errorf("не удалось переименовать подписку: %w", err)
+		}
+		fmt.Fprintf(stdout, "[OK] Подписка '%s' переименована в '%s'\n", oldName, newName)
+		return nil
+	case "update", "upd":
+		name := args[1]
+		if len(args) < 2 {
+			return errors.New("usage: qwdtt sub update <name> [-y]")
+		}
+		if !subscription.IsSubscriptionName(name) {
+			return fmt.Errorf("подписка '%s' не найдена", name)
+		}
+		sub, err := subscription.LoadSubscription(name)
+		if err != nil {
+			return fmt.Errorf("не удалось загрузить подписку: %w", err)
+		}
+		created, removed, err := subscription.ApplySubscription(name, sub.URL)
+		if err != nil {
+			return fmt.Errorf("не удалось обновить подписку: %w", err)
+		}
+		fmt.Fprintf(stdout, "[OK] Подписка '%s' обновлена: создано %d профилей, удалено %d\n", name, len(created), len(removed))
 		return nil
 	default:
 		return fmt.Errorf("subscription %s: не реализован в новой структуре cmd/qwdtt. Используйте Legacy-бинарник (go build .) или дождитесь полного переноса", args[0])

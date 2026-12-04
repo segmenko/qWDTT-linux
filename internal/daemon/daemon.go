@@ -3,11 +3,13 @@ package daemon
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/sevlyar/go-daemon"
 )
@@ -28,7 +30,8 @@ func PidFilesDir() string {
 	return dir
 }
 
-func pidFilePath(profile string) string {
+// PidFilePath returns the path to the PID file for a profile.
+func PidFilePath(profile string) string {
 	return filepath.Join(PidFilesDir(), "qwdtt-"+profile+".pid")
 }
 
@@ -72,7 +75,7 @@ type DaemonManager struct {
 	daemonCtx  *daemon.Context
 }
 
-func newDaemonManager(profile string, autoSwitch bool) *DaemonManager {
+func NewDaemonManager(profile string, autoSwitch bool) *DaemonManager {
 	dm := &DaemonManager{
 		profile:    profile,
 		autoSwitch: autoSwitch,
@@ -80,7 +83,7 @@ func newDaemonManager(profile string, autoSwitch bool) *DaemonManager {
 	return dm
 }
 
-func (dm *DaemonManager) daemonProfileName() string {
+func (dm *DaemonManager) DaemonProfileName() string {
 	if dm.autoSwitch {
 		return "autoswitch"
 	}
@@ -89,9 +92,9 @@ func (dm *DaemonManager) daemonProfileName() string {
 
 func (dm *DaemonManager) Start() (*os.Process, bool, error) {
 	dm.daemonCtx = &daemon.Context{
-		PidFileName: pidFilePath(dm.daemonProfileName()),
+		PidFileName: PidFilePath(dm.DaemonProfileName()),
 		PidFilePerm: 0o644,
-		LogFileName: LogFilePath(dm.daemonProfileName()),
+		LogFileName: LogFilePath(dm.DaemonProfileName()),
 		LogFilePerm: 0o644,
 		WorkDir:     "/",
 		Umask:       022,
@@ -134,7 +137,7 @@ func (dm *DaemonManager) Stop() {
 }
 
 func (dm *DaemonManager) Pid() (int, error) {
-	pidStr, err := os.ReadFile(pidFilePath(dm.daemonProfileName()))
+	pidStr, err := os.ReadFile(PidFilePath(dm.DaemonProfileName()))
 	if err != nil {
 		return 0, fmt.Errorf("pid file not found: %w", err)
 	}
@@ -162,12 +165,26 @@ func signalProcessGroup(pid int, sig syscall.Signal) error {
 }
 
 func cleanupPidFile(profile string) {
-	_ = os.Remove(pidFilePath(profile))
+	_ = os.Remove(PidFilePath(profile))
 }
 
-func isAutoSwitchDaemon() bool {
-	pid, err := os.ReadFile(pidFilePath("autoswitch"))
+// IsAutoSwitchDaemon checks if the current process is an autoswitch daemon.
+func IsAutoSwitchDaemon() bool {
+	pid, err := os.ReadFile(PidFilePath("autoswitch"))
 	return err == nil && strings.TrimSpace(string(pid)) != ""
+}
+
+// IsDaemonRunning checks if a daemon process for the given profile is running.
+func IsDaemonRunning(profile string) bool {
+	pidStr, err := os.ReadFile(PidFilePath(profile))
+	if err != nil {
+		return false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(pidStr)))
+	if err != nil {
+		return false
+	}
+	return isProcessAlive(pid)
 }
 
 func initSignalHandler(done chan struct{}, sigCh chan os.Signal) {
@@ -186,4 +203,97 @@ func initSignalHandler(done chan struct{}, sigCh chan os.Signal) {
 			}
 		}
 	}()
+}
+
+func KillByPidFile(profile string) bool {
+	pid, err := ReadPidForProfile(profile)
+	if err != nil {
+		return false
+	}
+	if pid == 0 {
+		return false
+	}
+	return killDaemonProcess(pid, profile)
+}
+
+// ReadPidForProfile reads PID from pidfile (exported).
+func ReadPidForProfile(profile string) (int, error) {
+	path := PidFilePath(profile)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		return 0, fmt.Errorf("invalid pid in %s: %w", path, err)
+	}
+	return pid, nil
+}
+
+func killDaemonProcess(pid int, profile string) bool {
+	if pid == os.Getpid() {
+		return false
+	}
+
+	fmt.Printf("[*] Завершение процесса qwdtt (PID: %d) для профиля '%s'...\n", pid, profile)
+	defer CleanupPidFile(profile)
+
+	_ = syscall.Kill(pid, syscall.SIGINT)
+	time.Sleep(2 * time.Second)
+
+	if isProcessAlive(pid) {
+		fmt.Printf("[*] Принудительное завершение PID: %d...\n", pid)
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+	}
+	return true
+}
+
+func KillByPgrep(targetProfile string) {
+	cmd := exec.Command("pgrep", "-f", "qwdtt")
+	output, err := cmd.Output()
+	if err != nil {
+		return
+	}
+	pids := strings.Split(strings.TrimSpace(string(output)), "\n")
+	selfPID := fmt.Sprintf("%d", os.Getpid())
+
+	for _, pid := range pids {
+		pid = strings.TrimSpace(pid)
+		if pid == "" || pid == selfPID {
+			continue
+		}
+		cmdlinePath := fmt.Sprintf("/proc/%s/cmdline", pid)
+		cmdlineData, err := os.ReadFile(cmdlinePath)
+		if err != nil {
+			continue
+		}
+		if strings.Contains(string(cmdlineData), targetProfile) {
+			fmt.Printf("[*] Завершение процесса qwdtt (PID: %s) для профиля '%s'...\n", pid, targetProfile)
+			exec.Command("kill", "-INT", pid).Run()
+		}
+	}
+
+	time.Sleep(2 * time.Second)
+
+	for _, pid := range pids {
+		pid = strings.TrimSpace(pid)
+		if pid == "" || pid == selfPID {
+			continue
+		}
+		cmdlinePath := fmt.Sprintf("/proc/%s/cmdline", pid)
+		cmdlineData, err := os.ReadFile(cmdlinePath)
+		if err != nil {
+			continue
+		}
+		if strings.Contains(string(cmdlineData), targetProfile) {
+			if exec.Command("kill", "-0", pid).Run() == nil {
+				fmt.Printf("[*] Принудительное завершение PID: %s...\n", pid)
+				exec.Command("kill", "-9", pid).Run()
+			}
+		}
+	}
+}
+
+func CleanupPidFile(profile string) {
+	_ = os.Remove(PidFilePath(profile))
 }
