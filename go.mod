@@ -1,10 +1,12 @@
-module qwdtt
+module github.com/qwdtt/qwdtt
 
 go 1.26.0
 
 require (
 	github.com/bogdanfinn/fhttp v0.6.8
+	github.com/bogdanfinn/quic-go-utls v1.0.9-utls
 	github.com/bogdanfinn/tls-client v1.14.0
+	github.com/bogdanfinn/utls v1.7.7-barnius
 	github.com/cbeuw/connutil v1.0.1
 	github.com/godbus/dbus/v5 v5.2.2
 	github.com/google/nftables v0.3.0
@@ -14,10 +16,12 @@ require (
 	github.com/pion/logging v0.2.4
 	github.com/pion/transport/v4 v4.0.1
 	github.com/pion/turn/v5 v5.0.5
+	github.com/santhosh-tekuri/jsonschema/v6 v6.0.2
 	github.com/sevlyar/go-daemon v0.1.7
 	github.com/things-go/go-socks5 v0.0.5
 	github.com/vishvananda/netlink v1.3.1
 	github.com/windtf/wireproxy v1.1.2
+	go.yaml.in/yaml/v3 v3.0.4
 	golang.org/x/crypto v0.52.0
 	golang.org/x/net v0.54.0
 	golang.org/x/sys v0.45.0
@@ -30,8 +34,6 @@ require (
 	github.com/andybalholm/brotli v1.2.0 // indirect
 	github.com/bdandy/go-errors v1.2.2 // indirect
 	github.com/bdandy/go-socks4 v1.2.3 // indirect
-	github.com/bogdanfinn/quic-go-utls v1.0.9-utls // indirect
-	github.com/bogdanfinn/utls v1.7.7-barnius // indirect
 	github.com/bogdanfinn/websocket v1.5.5-barnius // indirect
 	github.com/go-ini/ini v1.67.0 // indirect
 	github.com/google/btree v1.1.2 // indirect

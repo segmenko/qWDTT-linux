@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"qwdtt/internal/core"
+	"github.com/qwdtt/qwdtt/internal/core"
 )
 
 const defaultTestTimeoutSec = 10
