@@ -24,12 +24,13 @@ func ConfigDir() string {
 	return dir
 }
 
-func deviceIDPath() string {
+// DeviceIDPath returns the path to the device ID file.
+func DeviceIDPath() string {
 	return filepath.Join(ConfigDir(), "device_id")
 }
 
 func GetOrCreateDeviceID() string {
-	path := deviceIDPath()
+	path := DeviceIDPath()
 
 	if data, err := os.ReadFile(path); err == nil {
 		id := strings.TrimSpace(string(data))

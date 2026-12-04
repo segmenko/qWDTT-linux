@@ -12,7 +12,7 @@ import (
 
 const version = "1.1.9"
 
-const usage = `qWDTT-linux v%s - VPN client via VK TURN servers
+var usage = `qWDTT-linux v%s - VPN client via VK TURN servers
 
 Usage:  qwdtt [OPTIONS] COMMAND
 
@@ -20,38 +20,7 @@ Config commands:
   check <file>        Validate a YAML configuration file
   schema              Print the JSON Schema for configuration
   schema <kind> <type> Print the JSON Schema for a module (transport|inbound <type>)
-
-Profile Management:
-  add <name> <wdtt://... or "qwdtt://config?name=...">  Add or renew a profile
-  edit <name1> [name2] ...    Edit existing profiles (alias: none)
-  remove <name1> [name2] ...  Remove profiles (alias: rm)
-  move <old_name> <new_name>  Rename a profile (alias: mv)
-  list [<group1> ...] [flags] Show profiles (alias: ls)
-  show <name1> [name2] ...    Show profile details (alias: sh)
-  share <name> [-qwdtt|-q]    Show profile share link and QR code
-  enable <name1> [name2] ...  Enable profiles (alias: en)
-  disable <name1> [name2] ... Disable profiles (alias: dis)
-  import <file>               Import profiles from JSON or ZIP file
-
-Subscription:
-  subscription <add|remove|show|move|update>  Manage subscriptions (alias: sub)
-
-Connection:
-  connect [profile] [flags]   Connect to VPN (alias: con)
-  disconnect [profile] [--all]  Disconnect from VPN (alias: discon)
-  switch                      Switch to next profile (alias: sw)
-  log [profile] [-n N] [-f]   Show daemon log (alias: lg)
-  debug                       Show debug information (alias: deb)
-  test [profile...] [flags]   Test profile connectivity
-
-Device ID:
-  device-id [id]              Show or set Device ID (alias: id)
-  regenerate-id               Generate a new Device ID
-
-General:
-  version                     Show version
-  help                        Show this message
-`
+` + usageTail
 
 func main() {
 	if err := run(os.Args[1:], os.Stdout, os.Stderr, &registry.Default); err != nil {
@@ -100,6 +69,46 @@ func run(args []string, stdout, stderr io.Writer, modules *registry.Modules) err
 			return err
 		}
 		return errors.New("usage: qwdtt schema [<transport|inbound> <type>]")
+	case "add":
+		return cmdAdd(args[1:], stdout)
+	case "edit":
+		return cmdEdit(args[1:], stdout)
+	case "remove", "rm":
+		return cmdRemove(args[1:], stdout)
+	case "move", "mv":
+		return cmdMove(args[1:], stdout)
+	case "list", "ls":
+		return cmdList(args[1:], stdout)
+	case "show", "sh":
+		return cmdShow(args[1:], stdout)
+	case "enable", "en":
+		return cmdEnable(args[1:], stdout)
+	case "disable", "dis":
+		return cmdDisable(args[1:], stdout)
+	case "device-id", "id":
+		return cmdDeviceID(args[1:], stdout)
+	case "regenerate-id":
+		return cmdRegenerateID(stdout)
+	case "connect", "con":
+		return cmdConnect(args[1:], stdout, stderr)
+	case "disconnect", "discon":
+		return cmdDisconnect(args[1:], stdout, stderr)
+	case "switch", "sw":
+		return cmdSwitch(stdout, stderr)
+	case "debug", "deb":
+		return cmdDebug(args[1:], stdout, stderr)
+	case "log", "lg":
+		return cmdLog(args[1:], stdout, stderr)
+	case "test":
+		return cmdTest(args[1:], stdout, stderr)
+	case "share":
+		return cmdShare(args[1:], stdout)
+	case "import":
+		return cmdImport(args[1:], stdout, stderr)
+	case "bl":
+		return cmdBl(args[1:], stdout, stderr)
+	case "subscription", "sub":
+		return cmdSubscription(args[1:], stdout, stderr)
 	default:
 		return fmt.Errorf("Unknown command: %s\n%s", args[0], usage)
 	}
