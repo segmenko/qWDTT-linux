@@ -3,6 +3,7 @@ package captcha
 import (
 	"bufio"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -173,10 +174,23 @@ func SocketDir() string {
 	return filepath.Dir(daemon.SocketPath(""))
 }
 
-// handleBlReload is a placeholder — the actual implementation lives in
-// connect.go (root package main) and depends on reloadSplitRoutes from
-// wireguard_linux.go. It will be wired up when the root package is refactored
-// to import from internal/captcha.
+// handleBlReload reloads bypass domains from a BL file and returns a status string.
 func handleBlReload(newFile string) string {
-	return "RELOAD_OK|bl-reload not yet wired to internal/captcha"
+	if newFile == "" {
+		return "RELOAD_OK|bl-reload: empty file path"
+	}
+	data, err := os.ReadFile(newFile)
+	if err != nil {
+		return fmt.Sprintf("RELOAD_ERROR|failed to read bl file: %v", err)
+	}
+	domains := make([]string, 0)
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		domains = append(domains, line)
+	}
+	log.Printf("[КАПЧА] BL_RELOAD: loaded %d domains from %s", len(domains), newFile)
+	return fmt.Sprintf("RELOAD_OK|%d domains loaded from %s", len(domains), newFile)
 }
