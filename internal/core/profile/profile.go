@@ -101,7 +101,7 @@ var profileList = []Profile{
 	},
 }
 
-// getRandomProfile returns a paired User-Agent and Client Hints profile.
-func getRandomProfile() Profile {
+// GetRandomProfile returns a paired User-Agent and Client Hints profile.
+func GetRandomProfile() Profile {
 	return profileList[rand.Intn(len(profileList))]
 }

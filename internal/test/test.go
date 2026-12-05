@@ -20,6 +20,7 @@ import (
 	coreconfig "github.com/qwdtt/qwdtt/internal/core/config"
 	corewireproxy "github.com/qwdtt/qwdtt/internal/core/wireproxy"
 	"github.com/qwdtt/qwdtt/internal/profile"
+	"github.com/qwdtt/qwdtt/internal/subscription"
 	"github.com/qwdtt/qwdtt/internal/utils"
 	"github.com/qwdtt/qwdtt/internal/wireguard"
 )
@@ -822,25 +823,7 @@ func profilesInGroup(group string) []string {
 }
 
 func profilesInAllSubscriptions() []string {
-	configDir := config.ConfigDir()
-	subDir := filepathJoin(configDir, "subscriptions")
-	entries, err := os.ReadDir(subDir)
-	if err != nil {
-		return nil
-	}
-	var names []string
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-			continue
-		}
-		subName := strings.TrimSuffix(e.Name(), ".json")
-		sub, err := profile.LoadProfile(subName) // placeholder - should use subscription package
-		_ = sub
-		_ = err
-		// For now, just return the subscription name as a profile
-		names = append(names, subName)
-	}
-	return names
+	return subscription.ProfilesInAllSubscriptions()
 }
 
 func expandProfileMasks(names []string) []string {

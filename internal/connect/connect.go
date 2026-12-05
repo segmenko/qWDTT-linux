@@ -28,6 +28,7 @@ import (
 	"github.com/qwdtt/qwdtt/internal/daemon"
 	"github.com/qwdtt/qwdtt/internal/notify"
 	"github.com/qwdtt/qwdtt/internal/profile"
+	"github.com/qwdtt/qwdtt/internal/suspend"
 	"github.com/qwdtt/qwdtt/internal/wireguard"
 )
 
@@ -531,34 +532,35 @@ func tryConnectProfile(
 	}
 
 	cfg := coreconfig.Config{
-		PeerAddr:    prof.PeerAddr,
-		Password:    prof.Password,
-		Hashes:      prof.Hashes,
-		Listen:      prof.Listen,
-		TurnHosts:   prof.TurnHosts,
-		TurnPort:    prof.TurnPort,
-		DeviceID:    deviceID,
-		Workers:     workers,
-		CaptchaMode: captchaMode,
-		MTU:         mtu,
-		DNS:         dnsArg,
-		Mode:        mode,
-		SocksPort:   socksPort,
-		SocksUser:   socksUser,
-		SocksPass:   socksPass,
-		RawMode:     mode == "raw",
-		RawPort:     strconv.Itoa(rawPort),
-		Transport:   transport,
+		PeerAddr:         prof.PeerAddr,
+		Password:         prof.Password,
+		Hashes:           prof.Hashes,
+		Listen:           prof.Listen,
+		TurnHosts:        prof.TurnHosts,
+		TurnPort:         prof.TurnPort,
+		DeviceID:         deviceID,
+		Workers:          workers,
+		CaptchaMode:      captchaMode,
+		MTU:              mtu,
+		DNS:              dnsArg,
+		Mode:             mode,
+		SocksPort:        socksPort,
+		SocksUser:        socksUser,
+		SocksPass:        socksPass,
+		RawMode:          mode == "raw",
+		RawPort:          strconv.Itoa(rawPort),
+		Transport:        transport,
 	}
 
 	if workers == defaultWorkers && prof.Workers > 0 {
 		cfg.Workers = prof.Workers
 	}
 
+	// Переопределение хешей из флага -vk (имеет приоритет над hashesOverride и профилем)
 	if hashesOverride != "" {
 		cfg.Hashes = nil
 		for _, h := range strings.Split(hashesOverride, ",") {
-			h = strings.TrimSpace(h)
+			h = normalizeVKJoinHash(h)
 			if h != "" {
 				cfg.Hashes = append(cfg.Hashes, h)
 			}
@@ -1089,5 +1091,23 @@ func (s *switchProfileSignal) trigger() {
 }
 
 func monitorSuspendResume(notifyCh chan<- bool, stopCh <-chan struct{}) {
-	// Placeholder - actual implementation in internal/suspend
+	suspend.MonitorSuspendResume(notifyCh, stopCh)
+}
+
+// normalizeVKJoinHash извлекает хеш звонка из ссылки или возвращает как есть.
+func normalizeVKJoinHash(input string) string {
+	s := strings.Trim(strings.TrimSpace(input), "<>\"'")
+	if s == "" {
+		return ""
+	}
+	lower := strings.ToLower(s)
+	if idx := strings.Index(lower, "/call/join/"); idx >= 0 {
+		s = s[idx+len("/call/join/"):]
+	} else if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		return ""
+	}
+	if idx := strings.IndexAny(s, "?#/"); idx != -1 {
+		s = s[:idx]
+	}
+	return strings.Trim(strings.TrimSpace(s), "/")
 }

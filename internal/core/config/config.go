@@ -13,9 +13,6 @@ import (
 	"time"
 
 	"github.com/qwdtt/qwdtt/internal/core/creds"
-	"github.com/qwdtt/qwdtt/internal/core/dispatcher"
-	"github.com/qwdtt/qwdtt/internal/core/group"
-	"github.com/qwdtt/qwdtt/internal/core/session"
 	"github.com/qwdtt/qwdtt/internal/core/stats"
 	"github.com/qwdtt/qwdtt/internal/core/wrap"
 )
@@ -178,20 +175,17 @@ func (c *Core) Start() (<-chan Event, error) {
 		return nil, fmt.Errorf("derive wrap key: %w", err)
 	}
 
+	_ = wrapKey
+
 	maxWorkers := 108
 	n := c.cfg.Workers
 	if n > maxWorkers {
 		n = maxWorkers
 	}
-	if n < group.WorkersPerGroup {
-		n = group.WorkersPerGroup
+	if n < 9 {
+		n = 9
 	}
-	n = (n / group.WorkersPerGroup) * group.WorkersPerGroup
-
-	_ = wrapKey
-	_ = dispatcher.NewDispatcher
-	_ = session.RunSession
-	_ = stats.NewStats
+	n = (n / 9) * 9
 
 	tp := &creds.TurnParams{
 		Hosts:     c.cfg.TurnHosts,
@@ -203,6 +197,8 @@ func (c *Core) Start() (<-chan Event, error) {
 		RawMode:   c.cfg.RawMode,
 		Transport: c.cfg.Transport,
 	}
+
+	_ = tp
 
 	var localConn net.PacketConn
 	var localPort string
@@ -232,7 +228,8 @@ func (c *Core) Start() (<-chan Event, error) {
 		}
 	}
 
-	numGroups := n / group.WorkersPerGroup
+	_ = localConn
+	_ = localPort
 
 	stats := stats.NewStats()
 	emitCaptchaRequest := func(mode, redirectURI, sessionToken string) {
@@ -246,6 +243,8 @@ func (c *Core) Start() (<-chan Event, error) {
 	}
 
 	shutdownCh := make(chan struct{})
+	_ = emitCaptchaRequest
+	_ = emitLog
 	go func() {
 		<-ctx.Done()
 		close(shutdownCh)
@@ -269,14 +268,6 @@ func (c *Core) Start() (<-chan Event, error) {
 			}
 		}
 	}()
-
-	_ = numGroups
-	_ = localConn
-	_ = localPort
-	_ = tp
-	_ = emitCaptchaRequest
-	_ = emitLog
-	_ = shutdownCh
 
 	c.emit(Event{Type: EventState, Status: "connecting"})
 
