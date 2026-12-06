@@ -16,11 +16,11 @@ import (
 	"github.com/pion/dtls/v3"
 	"github.com/pion/dtls/v3/pkg/crypto/selfsign"
 	"github.com/pion/logging"
-	piontransport "github.com/pion/transport/v4/stdnet"
+	"github.com/pion/transport/v4/stdnet"
 	pionturn "github.com/pion/turn/v5"
 
 	"github.com/qwdtt/qwdtt/internal/core/buf"
-	"github.com/qwdtt/qwdtt/internal/core/creds"
+	credsPkg "github.com/qwdtt/qwdtt/internal/core/creds"
 	"github.com/qwdtt/qwdtt/internal/core/dispatcher"
 	"github.com/qwdtt/qwdtt/internal/core/obfs"
 	"github.com/qwdtt/qwdtt/internal/core/protocol"
@@ -114,14 +114,14 @@ func (c *obfsDirectConn) SetWriteDeadline(t time.Time) error { return c.relay.Se
 // dispatcher and the TURN relay.
 func RunSession(
 	ctx context.Context,
-	tp *creds.TurnParams,
+	tp *credsPkg.TurnParams,
 	peer *net.UDPAddr,
 	d *dispatcher.Dispatcher,
 	localPort string,
 	getConfig bool,
 	configCh chan<- string,
 	sessionID int,
-	creds *creds.Credentials,
+	creds *credsPkg.Credentials,
 	deviceID, password string,
 	stats *stats.Stats,
 	allocateGate <-chan time.Time,
@@ -157,7 +157,7 @@ func RunSession(
 		STUNServerAddr:         turnAddr,
 		TURNServerAddr:         turnAddr,
 		Conn:                   turnConn,
-		Net:                    new(piontransport.Net),
+		Net:                    new(stdnet.Net),
 		Username:               creds.User,
 		Password:               creds.Pass,
 		RequestedAddressFamily: addrFamily,
@@ -184,6 +184,7 @@ func RunSession(
 	if err != nil {
 		if isAuthError(err) {
 			log.Printf("[СЕССИЯ #%d] Auth error on Allocate: %v", sessionID, err)
+			credsPkg.GetStreamCache(creds.CacheStreamID).RecordAuthError(time.Now().Unix())
 		}
 		errStr := err.Error()
 		if strings.Contains(errStr, "Quota") || strings.Contains(errStr, "486") {
@@ -191,6 +192,9 @@ func RunSession(
 		}
 		return false, fmt.Errorf("TURN Allocate: %w", err)
 	}
+
+	// Сбрасываем счетчик ошибок кредов при успешном выделении релея
+	credsPkg.GetStreamCache(creds.CacheStreamID).ResetAuthError()
 
 	log.Printf("[СЕССИЯ #%d] Relay: %s", sessionID, relay.LocalAddr())
 
@@ -382,45 +386,63 @@ func RunSession(
 	defer stats.ActiveConnections.Add(-1)
 
 	if getConfig && configCh != nil && tp.RawMode {
-		ip, dnsCSV, mtu, confErr := protocol.RequestRawConfig(activeConn, deviceID, password)
-		if confErr != nil {
-			errStr := confErr.Error()
-			if strings.Contains(errStr, "FATAL_AUTH") {
-				return false, confErr
+		for {
+			ip, dnsCSV, mtu, confErr := protocol.RequestRawConfig(activeConn, deviceID, password)
+			if confErr != nil {
+				errStr := confErr.Error()
+				if strings.Contains(errStr, "FATAL_AUTH") {
+					return false, confErr
+				}
+				log.Printf("[ВОРКЕР #%d] Ошибка RAW-конфига: %v", sessionID, confErr)
+				return false, fmt.Errorf("raw config request failed: %w", confErr)
 			}
-			log.Printf("[ВОРКЕР #%d] Ошибка RAW-конфига: %v", sessionID, confErr)
-		} else if ip != "" {
-			conf := fmt.Sprintf("RAWCONF:%s|%s|%d", ip, dnsCSV, mtu)
+			if ip != "" {
+				conf := fmt.Sprintf("RAWCONF:%s|%s|%d", ip, dnsCSV, mtu)
+				select {
+				case configCh <- conf:
+					configDelivered = true
+					log.Printf("[ВОРКЕР #%d] RAW-конфиг получен (ip=%s)", sessionID, ip)
+				default:
+					configDelivered = true
+					log.Printf("[ВОРКЕР #%d] RAW-конфиг уже был доставлен другим воркером", sessionID)
+				}
+				break
+			}
+			log.Printf("[ВОРКЕР #%d] Сервер ещё не назначил raw IP, ждём...", sessionID)
 			select {
-			case configCh <- conf:
-				configDelivered = true
-				log.Printf("[ВОРКЕР #%d] RAW-конфиг получен (ip=%s)", sessionID, ip)
-			default:
-				configDelivered = true
-				log.Printf("[ВОРКЕР #%d] RAW-конфиг уже был доставлен другим воркером", sessionID)
+			case <-ctx.Done():
+				return false, ctx.Err()
+			case <-time.After(2 * time.Second):
 			}
-		} else {
-			log.Printf("[ВОРКЕР #%d] Сервер ещё не назначил raw IP, повторим позже", sessionID)
 		}
 	} else if getConfig && configCh != nil {
-		conf, confErr := protocol.RequestConfig(activeConn, localPort, deviceID, password)
-		if confErr != nil {
-			errStr := confErr.Error()
-			if strings.Contains(errStr, "FATAL_AUTH") {
-				return false, confErr
+		for {
+			conf, confErr := protocol.RequestConfig(activeConn, localPort, deviceID, password)
+			if confErr != nil {
+				errStr := confErr.Error()
+				if strings.Contains(errStr, "FATAL_AUTH") {
+					return false, confErr
+				}
+				log.Printf("[ВОРКЕР #%d] Ошибка конфига: %v", sessionID, confErr)
+				return false, fmt.Errorf("config request failed: %w", confErr)
 			}
-			log.Printf("[ВОРКЕР #%d] Ошибка конфига: %v", sessionID, confErr)
-		} else if conf != "" {
+			if conf != "" {
+				select {
+				case configCh <- conf:
+					configDelivered = true
+					log.Printf("[ВОРКЕР #%d] Конфиг получен", sessionID)
+				default:
+					configDelivered = true
+					log.Printf("[ВОРКЕР #%d] Конфиг уже был доставлен другим воркером", sessionID)
+				}
+				break
+			}
+			log.Printf("[ВОРКЕР #%d] Сервер ещё не выдал конфиг, ждём...", sessionID)
 			select {
-			case configCh <- conf:
-				configDelivered = true
-				log.Printf("[ВОРКЕР #%d] Конфиг получен", sessionID)
-			default:
-				configDelivered = true
-				log.Printf("[ВОРКЕР #%d] Конфиг уже был доставлен другим воркером", sessionID)
+			case <-ctx.Done():
+				return false, ctx.Err()
+			case <-time.After(2 * time.Second):
 			}
-		} else {
-			log.Printf("[ВОРКЕР #%d] Сервер ещё не выдал конфиг, повторим позже", sessionID)
 		}
 	} else {
 		if authErr := protocol.SendAuth(activeConn, deviceID, password); authErr != nil {
@@ -433,7 +455,6 @@ func RunSession(
 	slot := &dispatcher.WorkerSlot{
 		ID:     sessionID,
 		SendCh: make(chan []byte, workerSendBuf),
-		PrioCh: make(chan []byte, 32),
 	}
 	d.Register(slot)
 	defer d.Unregister(slot)
@@ -479,7 +500,7 @@ func RunSession(
 					pkt[i] = keepaliveByte
 				}
 				select {
-				case slot.PrioCh <- pkt:
+				case slot.SendCh <- pkt:
 				default:
 					buf.PutPktBuf(pkt)
 				}
@@ -493,15 +514,6 @@ func RunSession(
 		defer func() {
 			for {
 				select {
-				case p := <-slot.PrioCh:
-					buf.PutPktBuf(p)
-				default:
-					goto drainSend
-				}
-			}
-		drainSend:
-			for {
-				select {
 				case p := <-slot.SendCh:
 					buf.PutPktBuf(p)
 				default:
@@ -513,14 +525,9 @@ func RunSession(
 			var pkt []byte
 			var ok bool
 			select {
-			case pkt, ok = <-slot.PrioCh:
-			default:
-				select {
-				case <-sessCtx.Done():
-					return
-				case pkt, ok = <-slot.PrioCh:
-				case pkt, ok = <-slot.SendCh:
-				}
+			case pkt, ok = <-slot.SendCh:
+			case <-sessCtx.Done():
+				return
 			}
 			if !ok {
 				return
@@ -601,9 +608,9 @@ func RunSession(
 // RunPing measures RTT to a TURN relay.
 func RunPing(
 	ctx context.Context,
-	tp *creds.TurnParams,
+	tp *credsPkg.TurnParams,
 	peer *net.UDPAddr,
-	creds *creds.Credentials,
+	creds *credsPkg.Credentials,
 	allocateGate <-chan time.Time,
 ) (int64, error) {
 	startPing := time.Now()
@@ -631,7 +638,7 @@ func RunPing(
 		STUNServerAddr:         turnAddr,
 		TURNServerAddr:         turnAddr,
 		Conn:                   turnConn,
-		Net:                    new(piontransport.Net),
+		Net:                    new(stdnet.Net),
 		Username:               creds.User,
 		Password:               creds.Pass,
 		RequestedAddressFamily: addrFamily,

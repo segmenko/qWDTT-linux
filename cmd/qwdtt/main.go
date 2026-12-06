@@ -4,7 +4,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 
+	"github.com/qwdtt/qwdtt/internal/config"
+	"github.com/qwdtt/qwdtt/internal/daemon"
+	"github.com/qwdtt/qwdtt/internal/profile"
+	"github.com/qwdtt/qwdtt/internal/subscription"
 	"github.com/qwdtt/qwdtt/registry"
 )
 
@@ -75,6 +80,70 @@ func run(args []string, stdout, stderr io.Writer, modules *registry.Modules) err
 		return cmdBl(args[1:], stdout, stderr)
 	case "subscription", "sub":
 		return cmdSubscription(args[1:], stdout, stderr)
+	case "__complete_subscriptions":
+		for _, name := range subscription.ListSubscriptions() {
+			fmt.Println(name)
+		}
+		return nil
+	case "__complete_enabled":
+		for _, name := range profile.ListProfileNames() {
+			fmt.Println(name)
+		}
+		return nil
+	case "__complete_disabled":
+		for _, name := range profile.ListDisabledProfileNames() {
+			fmt.Println(name)
+		}
+		return nil
+	case "__complete_all":
+		for _, name := range profile.ListAllProfileNames() {
+			fmt.Println(name)
+		}
+		return nil
+	case "__complete_user":
+		for _, name := range profile.ListNonReadOnlyProfileNames() {
+			fmt.Println(name)
+		}
+		return nil
+	case "__complete_logs":
+		for _, name := range daemon.ListLogProfileNames() {
+			fmt.Println(name)
+		}
+		return nil
+	case "__complete_groups":
+		seen := make(map[string]bool)
+		for _, name := range profile.ListAllProfileNames() {
+			prof, err := profile.LoadProfile(name)
+			if err != nil {
+				continue
+			}
+			for _, g := range prof.Groups {
+				if !seen[g] {
+					seen[g] = true
+					fmt.Println(g)
+				}
+			}
+		}
+		return nil
+	case "__complete_running":
+		running := make(map[string]bool)
+		for _, name := range profile.ListAllProfileNames() {
+			if daemon.IsDaemonRunning(name) {
+				running[name] = true
+			}
+		}
+		if cur := config.GetAutoswitchCurrentProfile(); cur != "" && daemon.IsAutoSwitchDaemon() {
+			running[cur] = true
+		}
+		names := make([]string, 0, len(running))
+		for name := range running {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			fmt.Println(name)
+		}
+		return nil
 	default:
 		return fmt.Errorf("Unknown command: %s\n%s", args[0], usage)
 	}

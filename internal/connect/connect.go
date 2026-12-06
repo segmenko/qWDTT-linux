@@ -20,11 +20,17 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/vishvananda/netlink"
+	"golang.zx2c4.com/wireguard/wgctrl"
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
+
 	"github.com/qwdtt/qwdtt/internal/captcha"
 	"github.com/qwdtt/qwdtt/internal/config"
 	coreconfig "github.com/qwdtt/qwdtt/internal/core/config"
 	coretun "github.com/qwdtt/qwdtt/internal/core/tun"
 	corewireproxy "github.com/qwdtt/qwdtt/internal/core/wireproxy"
+	"github.com/qwdtt/qwdtt/internal/core/dispatcher"
+	"github.com/qwdtt/qwdtt/internal/core/group"
 	"github.com/qwdtt/qwdtt/internal/daemon"
 	"github.com/qwdtt/qwdtt/internal/notify"
 	"github.com/qwdtt/qwdtt/internal/profile"
@@ -46,13 +52,18 @@ type ConnectParams struct {
 	SocksPort     int
 	SocksUser     string
 	SocksPass     string
-	SocksBindAddr bool
-	SocksListen   string
-	RawPort       int
-	Transport     string
-	LogFlag       bool
-	BlackList     string
-	BlackListFile string
+	SocksBindAddr    bool
+	SocksListen      string
+	RawPort          int
+	Transport        string
+	LogFlag          bool
+	BlackList        string
+	BlackListFile    string
+	VkAuthMode       string
+	TeamsCacheFile   string
+	VkAnonPath       string
+	VkCredsFile      string
+	AutoSwitchTimeout time.Duration
 }
 
 // ConnectResult is the outcome of a connect attempt.
@@ -85,6 +96,11 @@ const defaultWorkers = 9
 
 // Connect runs the connect command logic.
 func Connect(params ConnectParams, stdout io.Writer) (*ConnectResult, error) {
+	// Default auto-switch timeout.
+	if params.AutoSwitchTimeout == 0 {
+		params.AutoSwitchTimeout = 120 * time.Second
+	}
+
 	// Resolve profile name
 	daemonProfile := params.ProfileName
 	if daemonProfile == "" && params.AutoSwitch {
@@ -288,6 +304,8 @@ func Connect(params ConnectParams, stdout io.Writer) (*ConnectResult, error) {
 		sockTimeout := 3 * time.Second
 		if params.AutoSwitch {
 			sockTimeout = 15 * time.Second
+		} else {
+			sockTimeout = 10 * time.Second
 		}
 		if err := waitForSocket(sockPath, sockTimeout); err != nil {
 			log.Printf("[WARNING] Демон запущен, но сокет недоступен: %v", err)
@@ -301,7 +319,7 @@ func Connect(params ConnectParams, stdout io.Writer) (*ConnectResult, error) {
 
 		if params.LogFlag {
 			fmt.Fprintln(stdout, "[*] Вывод лога в реальном времени (Ctrl+C для выхода)")
-			go tailLogFile(logFile)
+			go TailLogFile(logFile)
 			termCh := make(chan os.Signal, 1)
 			signal.Notify(termCh, syscall.SIGINT, syscall.SIGTERM)
 			<-termCh
@@ -441,6 +459,7 @@ func Connect(params ConnectParams, stdout io.Writer) (*ConnectResult, error) {
 					params.Workers, params.MTU, params.Hashes, params.DNS, params.CaptchaMode,
 					params.AutoSwitch, params.Mode, params.SocksPort, params.SocksUser, params.SocksPass,
 					params.SocksBindAddr, params.SocksListen, params.RawPort, params.Transport,
+					params.VkAuthMode, params.TeamsCacheFile, params.AutoSwitchTimeout,
 					sigCh, stopCh, cs.SolveChan(), sw.get(),
 					splitCfg,
 					!params.AutoSwitch,
@@ -504,6 +523,9 @@ func tryConnectProfile(
 	socksListenAddr string,
 	rawPort int,
 	transport string,
+	vkAuthMode string,
+	teamsCacheFile string,
+	autoSwitchTimeout time.Duration,
 	sigCh chan os.Signal,
 	stopCh chan struct{},
 	captchaCh <-chan string,
@@ -531,6 +553,13 @@ func tryConnectProfile(
 		deviceID = config.GetOrCreateDeviceID()
 	}
 
+	if vkAuthMode == "" && prof.VkAuthMode != "" {
+		vkAuthMode = prof.VkAuthMode
+	}
+	if teamsCacheFile == "" && prof.TeamsCacheFile != "" {
+		teamsCacheFile = prof.TeamsCacheFile
+	}
+
 	cfg := coreconfig.Config{
 		PeerAddr:         prof.PeerAddr,
 		Password:         prof.Password,
@@ -550,6 +579,8 @@ func tryConnectProfile(
 		RawMode:          mode == "raw",
 		RawPort:          strconv.Itoa(rawPort),
 		Transport:        transport,
+		VkAuthMode:       vkAuthMode,
+		TeamsCacheFile:   teamsCacheFile,
 	}
 
 	if workers == defaultWorkers && prof.Workers > 0 {
@@ -579,6 +610,14 @@ func tryConnectProfile(
 	} else if cfg.Listen == "" {
 		cfg.Listen = "127.0.0.1:" + defaultListenPort
 	}
+
+	// Округление количества воркеров вниз до кратного WorkersPerGroup (как в Android-клиенте).
+	// Если пользователь запросил некратное число — последняя неполная группа отбрасывается,
+	// чтобы каждая группа была ровно по 9 потоков с одной квотой TURN.
+	if cfg.Workers < group.WorkersPerGroup {
+		cfg.Workers = group.WorkersPerGroup
+	}
+	cfg.Workers = (cfg.Workers / group.WorkersPerGroup) * group.WorkersPerGroup
 
 	log.Printf("[КЛИЕНТ] Подключение к профилю '%s'...", profileName)
 	log.Println("[КЛИЕНТ] ════════════════════════════════════════════════════")
@@ -617,19 +656,105 @@ func tryConnectProfile(
 		return false, false, autoSwitch
 	}
 
+	// ── Значения, сохранённые Core.Start() ──
+	tp := c.GetTurnParams()
+	localConn := c.GetLocalConn()
+	localPort := c.GetLocalPort()
+	ctx := c.GetCtx()
+	stats := c.GetStats()
+
+	// Peer адрес
+	peer, err := net.ResolveUDPAddr("udp", cfg.PeerAddr)
+	if err != nil {
+		notify.NotifyError(profileName, "Ошибка разрешения пира")
+		log.Printf("[ERROR] Ошибка разрешения пира: %v", err)
+		if !skipActiveProfileClear {
+			config.ClearActiveProfile()
+		}
+		return false, false, autoSwitch
+	}
+
+	// Пароль подключения из конфига
+	password := cfg.Password
+
+	// ── Состояние подключения ──
+	connected = false
+	wgConfigured := false
+	rawConfigured := false
+
+	// ── Диспетчер пакетов ──
+	var disp *dispatcher.Dispatcher
+	if mode == "raw" || mode == "tun" {
+		disp = dispatcher.NewDispatcherPendingTUN(ctx, stats)
+		rawTunFD := c.GetRawTunFD()
+		if rawTunFD != nil {
+			disp.AttachTUN(rawTunFD)
+			log.Printf("[CORE] Raw-режим: TUN %s создан, диспетчер привязан", coretun.RawIfaceName)
+		}
+	} else {
+		disp = dispatcher.NewDispatcher(ctx, localConn, stats)
+	}
+	defer disp.Shutdown()
+
+	// ── Канал конфига ──
+	configCh := make(chan string, 1)
+
+	var wr *corewireproxy.WireproxyRunner
+
+	// ── Запуск групп воркеров (каждые 9, параллельный старт) ──
+	numGroups := (cfg.Workers + group.WorkersPerGroup - 1) / group.WorkersPerGroup
+	if numGroups < 1 {
+		numGroups = 1
+	}
+	var workerWg sync.WaitGroup
+
+	for g := 0; g < numGroups; g++ {
+		startIdx := g * group.WorkersPerGroup
+		endIdx := startIdx + group.WorkersPerGroup
+		if endIdx > cfg.Workers {
+			endIdx = cfg.Workers
+		}
+		thisGroupSize := endIdx - startIdx
+		if thisGroupSize <= 0 {
+			continue
+		}
+
+		ids := make([]int, thisGroupSize)
+		for i := range ids {
+			ids[i] = g*group.WorkersPerGroup + i + 1
+		}
+
+		isFirst := (g == 0)
+		var cc chan<- string
+		if isFirst {
+			cc = configCh
+		}
+
+		workerWg.Add(1)
+		go func(groupID int, hashIndex int, workerIds []int, configChan chan<- string) {
+			defer workerWg.Done()
+			group.WorkerGroup(
+				ctx, groupID, hashIndex, tp, peer, disp, localPort,
+				isFirst, configChan, workerIds, c.GetPauseFlag(),
+				deviceID, password, stats, nil, nil,
+			)
+		}(g+1, g, ids, cc)
+	}
+
+	// Когда все воркеры завершатся — закрываем configCh
+	go func() {
+		workerWg.Wait()
+		close(configCh)
+	}()
+
 	suspendCh := make(chan bool, 1)
 	suspendStopCh := make(chan struct{})
 	defer close(suspendStopCh)
 	go monitorSuspendResume(suspendCh, suspendStopCh)
 
-	connected = false
-	wgConfigured := false
-	rawConfigured := false
-	var wr *corewireproxy.WireproxyRunner
-
 	var timeout *time.Timer
 	if autoSwitch {
-		timeout = time.NewTimer(120 * time.Second)
+		timeout = time.NewTimer(autoSwitchTimeout)
 		defer timeout.Stop()
 	}
 
@@ -676,6 +801,80 @@ func tryConnectProfile(
 			c.Stop()
 			teardownMode()
 			return false, false, false
+		case rawConf, ok := <-configCh:
+			if !ok {
+				if !connected {
+					log.Println("[!] Все воркеры завершены без установки туннеля")
+					teardownMode()
+					if !skipActiveProfileClear {
+						config.ClearActiveProfile()
+					}
+					return false, false, false
+				}
+				return false, false, false
+			}
+			if strings.HasPrefix(rawConf, "RAWCONF:") {
+				parts := strings.Split(strings.TrimPrefix(rawConf, "RAWCONF:"), "|")
+				if len(parts) != 3 {
+					log.Printf("[RAW] Некорректный RAWCONF: %q", rawConf)
+					continue
+				}
+				ip, dnsCSV, mtuStr := parts[0], parts[1], parts[2]
+				log.Printf("[RAW] Конфиг: IP=%s DNS=%s MTU=%s", ip, dnsCSV, mtuStr)
+
+				mtu := 1280
+				if n, err := strconv.Atoi(mtuStr); err == nil && n > 0 {
+					mtu = n
+				}
+				if err := coretun.SetupRawTUN(coretun.RawIfaceName, ip, mtu); err != nil {
+					notify.NotifyError(profileName, "Не удалось настроить raw TUN интерфейс")
+					log.Printf("[ERROR] Не удалось настроить raw TUN: %v", err)
+					continue
+				}
+				rawConfigured = true
+				log.Printf("[OK] Raw TUN интерфейс %s настроен, IP=%s, MTU=%d", coretun.RawIfaceName, ip, mtu)
+				log.Println("[OK] Туннель активен")
+				c.EmitRunning()
+			} else {
+				if mode == "socks" {
+					var bypassDomains []string
+					var bypassIPs []string
+					if splitCfg != nil && len(splitCfg.Domains) > 0 {
+						bypassDomains = splitCfg.Domains
+						bypassIPs, _, _ = wireguard.ResolveDomainIPs(splitCfg.Domains)
+					}
+					wr = corewireproxy.NewWireproxyRunner(socksPort, socksUser, socksPass, cfg.SocksBindAddr, bypassDomains, bypassIPs)
+					log.Println("[OK] Туннель активен")
+					c.EmitRunning()
+					if err := wr.Start(context.Background(), rawConf); err != nil {
+						notify.NotifyError(profileName, "Не удалось запустить SOCKS5 сервер")
+						log.Printf("[ERROR] Не удалось запустить SOCKS5 сервер: %v", err)
+						continue
+					}
+					log.Printf("[OK] SOCKS5 сервер запущен на порту %d", socksPort)
+					cs.SetRouter(wr.Router())
+				} else if mode == "tun" {
+					if err := applyWGConfig(rawConf, c.GetTurnIPs(), splitCfg); err != nil {
+						notify.NotifyError(profileName, "Ошибка настройки WireGuard")
+						log.Printf("[ERROR] Ошибка настройки WireGuard: %v", err)
+						continue
+					}
+					wgConfigured = true
+					log.Println("[OK] Туннель активен")
+					c.EmitRunning()
+				} else {
+					rawTunFD := c.GetRawTunFD()
+					if rawTunFD == nil {
+						notify.NotifyError(profileName, "Raw TUN не создан в Core.Start()")
+						log.Printf("[ERROR] Raw TUN fd is nil for raw mode")
+						continue
+					}
+					rawConfigured = true
+					log.Printf("[OK] Raw TUN интерфейс %s готов (fd=%d)", coretun.RawIfaceName, rawTunFD.Fd())
+					log.Println("[OK] Туннель активен")
+					c.EmitRunning()
+				}
+			}
 		case ev, ok := <-events:
 			if !ok {
 				teardownMode()
@@ -774,109 +973,6 @@ func tryConnectProfile(
 					if timeout != nil {
 						timeout.Stop()
 					}
-				} else if ev.Name == "wg_config" && !wgConfigured {
-					wgConfigured = true
-					log.Printf("[*] WireGuard конфиг получен (%d байт)", len(ev.Data))
-
-					if mode == "socks" {
-						var bypassDomains []string
-						var bypassIPs []string
-						if splitCfg != nil && len(splitCfg.Domains) > 0 {
-							bypassDomains = splitCfg.Domains
-							bypassIPs, _, _ = wireguard.ResolveDomainIPs(splitCfg.Domains)
-						}
-						wr = corewireproxy.NewWireproxyRunner(socksPort, socksUser, socksPass, cfg.SocksBindAddr, bypassDomains, bypassIPs)
-						if err := wr.Start(context.Background(), ev.Data); err != nil {
-							notify.NotifyError(profileName, "Не удалось запустить SOCKS5 сервер")
-							log.Printf("[ERROR] Не удалось запустить SOCKS5 сервер: %v", err)
-							c.Stop()
-							if !skipActiveProfileClear {
-								config.ClearActiveProfile()
-							}
-							return false, false, false
-						}
-						log.Printf("[OK] SOCKS5 сервер запущен на порту %d", socksPort)
-						// activeWireproxy.Store(wr) -- need to set this
-						cs.SetRouter(wr.Router())
-						if splitCfg != nil && len(splitCfg.Domains) > 0 {
-							log.Printf("[*] Split tunnel (blacklist): %d доменов, %d IP напрямую",
-								len(splitCfg.Domains), len(bypassIPs))
-						}
-						if splitCfg != nil {
-							var kernelRoutes []string
-							if wireguard.IsKernelInterfaceActive() || wireguard.RawIfaceActive() {
-								gw4, gw6 := wireguard.DefaultGateways()
-								kernelRoutes = wireguard.AddKernelBypassRoutes(splitCfg.Domains, gw4, gw6)
-							}
-							_ = config.WriteSplitCfg(profileName, splitCfg.RawBl, splitCfg.RawFile, splitCfg.Domains, kernelRoutes)
-						}
-						if autoSwitch {
-							if err := config.SetAutoswitchCurrentProfile(profileName); err != nil {
-								log.Printf("[WARNING] Не удалось сохранить текущий профиль autoswitch: %v", err)
-							}
-						}
-						notify.NotifyConnected(profileName, mode, int32(cfg.Workers))
-
-						if timeout != nil {
-							timeout.Stop()
-						}
-					} else {
-						turnIPs := c.GetTurnIPs()
-						log.Printf("[*] Настройка интерфейса wg-qwdtt...")
-
-						foreignDomains := wireguard.FetchActiveSocksBypassDomains(profileName)
-						var origDomains []string
-						if splitCfg != nil {
-							origDomains = splitCfg.Domains
-							splitCfg.Domains = wireguard.MergeBypassDomains(origDomains, foreignDomains)
-						}
-						if err := applyWGConfig(ev.Data, turnIPs, splitCfg); err != nil {
-							notify.NotifyError(profileName, "Ошибка настройки WireGuard")
-							log.Printf("[ERROR] Ошибка настройки WireGuard: %v", err)
-							c.Stop()
-							wireguard.TeardownWG()
-							if !skipActiveProfileClear {
-								config.ClearActiveProfile()
-							}
-							return false, false, true
-						}
-						if splitCfg == nil && len(foreignDomains) > 0 {
-							gw4, gw6 := wireguard.DefaultGateways()
-							wireguard.AddKernelBypassRoutes(foreignDomains, gw4, gw6)
-						}
-						log.Println("[OK] WireGuard интерфейс настроен и активен")
-
-						log.Println("[*] Проверка работоспособности туннеля...")
-						time.Sleep(2 * time.Second)
-						if err := wireguard.TestWGConnectivity(); err != nil {
-							notify.NotifyError(profileName, "Туннель не работает")
-							log.Printf("[ERROR] Туннель не работает: %v", err)
-							c.Stop()
-							wireguard.TeardownWG()
-							if !skipActiveProfileClear {
-								config.ClearActiveProfile()
-							}
-							return false, false, autoSwitch
-						}
-						log.Println("[OK] Туннель работает корректно")
-						log.Println("[*] Весь трафик теперь идет через VPN")
-
-						if splitCfg != nil {
-							_ = config.WriteSplitCfg(profileName, splitCfg.RawBl, splitCfg.RawFile, origDomains, wireguard.SplitRoutes())
-						}
-
-						if autoSwitch {
-							if err := config.SetAutoswitchCurrentProfile(profileName); err != nil {
-								log.Printf("[WARNING] Не удалось сохранить текущий профиль autoswitch: %v", err)
-							}
-						}
-						notify.NotifyConnected(profileName, mode, int32(cfg.Workers))
-
-						if timeout != nil {
-							timeout.Stop()
-						}
-					}
-
 				} else if ev.Name == "workers_completed" {
 					log.Println("[*] All workers completed")
 					teardownMode()
@@ -1034,7 +1130,7 @@ func waitForSocket(path string, timeout time.Duration) error {
 	return fmt.Errorf("socket %s not created within %s", path, timeout)
 }
 
-func tailLogFile(path string) {
+func TailLogFile(path string) {
 	for {
 		file, err := os.Open(path)
 		if err != nil {
@@ -1061,10 +1157,265 @@ func tailLogFile(path string) {
 }
 
 // applyWGConfig applies a WireGuard configuration to the kernel interface.
+// Создаёт настоящий WireGuard интерфейс wg-qwdtt (не raw TUN), назначает IP,
+// поднимает интерфейс и настраивает маршруты.
 func applyWGConfig(conf string, turnIPs []string, splitCfg *wireguard.SplitTunnelConfig) error {
-	// For now, just log it
-	log.Printf("[*] Applying WG config with %d TURN IPs", len(turnIPs))
+	addr, mtu, wg, err := parseWGConfig(conf)
+	if err != nil {
+		return fmt.Errorf("failed to parse wg config: %w", err)
+	}
+
+	if addr == "" {
+		return fmt.Errorf("no Address found in config")
+	}
+
+	var splitCfgDomains []string
+	if splitCfg != nil && len(splitCfg.Domains) > 0 {
+		splitCfgDomains = splitCfg.Domains
+	}
+
+	// If the interface already exists, tear it down first.
+	if link, e := netlink.LinkByName(wgIface); e == nil && link != nil {
+		if e := TeardownWG(); e != nil {
+			return fmt.Errorf("failed to remove existing interface: %w", e)
+		}
+	}
+
+	// Create the wireguard interface (replaces `ip link add ... type wireguard`).
+	if err := netlink.LinkAdd(&netlink.Wireguard{LinkAttrs: netlink.LinkAttrs{Name: wgIface}}); err != nil {
+		return fmt.Errorf("failed to create wireguard interface: %w\n\nRequired network capabilities:\n  sudo setcap cap_net_admin+eip qwdtt\n\nNixOS setup:\n  services.qwdtt.enable = true;  # включает wrappers.enable = true; по умолчанию", err)
+	}
+
+	link, err := netlink.LinkByName(wgIface)
+	if err != nil {
+		TeardownWG()
+		return fmt.Errorf("failed to lookup new interface: %w", err)
+	}
+
+	// Apply WireGuard keys/peers via wgctrl (replaces `wg setconf`).
+	if err := configureWgDevice(&wg); err != nil {
+		TeardownWG()
+		return err
+	}
+
+	if err := netlink.LinkSetUp(link); err != nil {
+		TeardownWG()
+		return fmt.Errorf("failed to bring up interface: %w", err)
+	}
+
+	// Assign addresses (addr may be comma-separated CIDRs or bare IPs).
+	for _, a := range strings.Split(addr, ",") {
+		a = strings.TrimSpace(a)
+		if a == "" {
+			continue
+		}
+		ipnet, e := parseIPNet(a)
+		if e != nil {
+			TeardownWG()
+			return fmt.Errorf("failed to parse address %q: %w", a, e)
+		}
+		if e := netlink.AddrAdd(link, &netlink.Addr{IPNet: ipnet}); e != nil {
+			TeardownWG()
+			return fmt.Errorf("failed to assign IP %s: %w", ipnet.String(), e)
+		}
+	}
+
+	mtuInt := 0
+	if mtu != "" {
+		if n, err := strconv.Atoi(mtu); err == nil {
+			mtuInt = n
+		}
+	}
+	if mtuInt > 0 {
+		if err := netlink.LinkSetMTU(link, mtuInt); err != nil {
+			TeardownWG()
+			return fmt.Errorf("failed to set MTU %d: %w", mtuInt, err)
+		}
+	}
+
+	// Discover the default gateways.
+	gw4, gw6 := wireguard.DefaultGateways()
+
+	if gw4 != nil || gw6 != nil {
+		wireguard.ApplyTurnIPsBypass(turnIPs, gw4, gw6)
+
+		// Blacklist: более специфичные маршруты через прямой шлюз (обход туннеля).
+		wireguard.AddKernelBypassRoutes(splitCfgDomains, gw4, gw6)
+	}
+
+	// Полный туннель: IPv4 /1 + IPv6 /1
+	for _, cidr := range []string{"0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"} {
+		_, dst, perr := net.ParseCIDR(cidr)
+		if perr != nil {
+			continue
+		}
+		if e := netlink.RouteAdd(&netlink.Route{LinkIndex: link.Attrs().Index, Dst: dst}); e != nil {
+			log.Printf("[WARNING] failed to add route %s: %v", cidr, e)
+		}
+	}
+
+	log.Printf("[*] Интерфейс %s поднят, IP=%s, MTU=%s", wgIface, addr, mtu)
+	log.Printf("[*] Маршруты по умолчанию через %s настроены", wgIface)
+	log.Printf("[*] TURN-IP обход настроен: %d адресов", len(turnIPs))
+	if len(splitCfgDomains) > 0 {
+		log.Printf("[*] Split tunnel обход: %d доменов", len(splitCfgDomains))
+	}
+
 	return nil
+}
+
+// parseWGConfig парсит WG конфиг и возвращает Address, MTU и wgtypes.Config.
+func parseWGConfig(conf string) (string, string, wgtypes.Config, error) {
+	var addr string
+	var mtu string
+	var cfg wgtypes.Config
+
+	lines := strings.Split(conf, "\n")
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "Address") {
+			parts := strings.SplitN(trimmed, "=", 2)
+			if len(parts) == 2 {
+				addr = strings.TrimSpace(parts[1])
+			}
+		}
+		if strings.HasPrefix(trimmed, "MTU") {
+			parts := strings.SplitN(trimmed, "=", 2)
+			if len(parts) == 2 {
+				mtu = strings.TrimSpace(parts[1])
+			}
+		}
+		if strings.HasPrefix(trimmed, "PrivateKey") {
+			parts := strings.SplitN(trimmed, "=", 2)
+			if len(parts) == 2 {
+				key, err := wgtypes.ParseKey(strings.TrimSpace(parts[1]))
+				if err != nil {
+					return "", "", cfg, fmt.Errorf("failed to parse private key: %w", err)
+				}
+				cfg.PrivateKey = &key
+			}
+		}
+		if strings.HasPrefix(trimmed, "ListenPort") {
+			parts := strings.SplitN(trimmed, "=", 2)
+			if len(parts) == 2 {
+				port, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+				if err != nil {
+					return "", "", cfg, fmt.Errorf("failed to parse listen port: %w", err)
+				}
+				cfg.ListenPort = &port
+			}
+		}
+		if strings.HasPrefix(trimmed, "[Peer]") {
+			peer := wgtypes.PeerConfig{}
+			for j := i + 1; j < len(lines); j++ {
+				pLine := strings.TrimSpace(lines[j])
+				if pLine == "" || strings.HasPrefix(pLine, "[") {
+					break
+				}
+				if strings.HasPrefix(pLine, "PublicKey") {
+					pParts := strings.SplitN(pLine, "=", 2)
+					if len(pParts) == 2 {
+						key, err := wgtypes.ParseKey(strings.TrimSpace(pParts[1]))
+						if err != nil {
+							return "", "", cfg, fmt.Errorf("failed to parse peer public key: %w", err)
+						}
+						peer.PublicKey = key
+					}
+				} else if strings.HasPrefix(pLine, "AllowedIPs") {
+					pParts := strings.SplitN(pLine, "=", 2)
+					if len(pParts) == 2 {
+						for _, ip := range strings.Split(strings.TrimSpace(pParts[1]), ",") {
+							ip = strings.TrimSpace(ip)
+							if ip == "" {
+								continue
+							}
+							_, cidr, err := net.ParseCIDR(ip)
+							if err != nil {
+								return "", "", cfg, fmt.Errorf("failed to parse allowed IP %q: %w", ip, err)
+							}
+							peer.AllowedIPs = append(peer.AllowedIPs, *cidr)
+						}
+					}
+				} else if strings.HasPrefix(pLine, "Endpoint") {
+					pParts := strings.SplitN(pLine, "=", 2)
+					if len(pParts) == 2 {
+						ep, err := net.ResolveUDPAddr("udp", strings.TrimSpace(pParts[1]))
+						if err != nil {
+							return "", "", cfg, fmt.Errorf("failed to parse endpoint %q: %w", strings.TrimSpace(pParts[1]), err)
+						}
+						peer.Endpoint = ep
+					}
+				} else if strings.HasPrefix(pLine, "PersistentKeepalive") {
+					pParts := strings.SplitN(pLine, "=", 2)
+					if len(pParts) == 2 {
+						sec, err := strconv.Atoi(strings.TrimSpace(pParts[1]))
+						if err != nil {
+							return "", "", cfg, fmt.Errorf("failed to parse persistent keepalive: %w", err)
+						}
+						d := time.Duration(sec) * time.Second
+						peer.PersistentKeepaliveInterval = &d
+					}
+				}
+			}
+			cfg.Peers = append(cfg.Peers, peer)
+		}
+	}
+
+	return addr, mtu, cfg, nil
+}
+
+// configureWgDevice применяет конфигурацию WireGuard через wgctrl.
+func configureWgDevice(cfg *wgtypes.Config) error {
+	w, err := wgctrl.New()
+	if err != nil {
+		return fmt.Errorf("failed to init wgctrl: %w", err)
+	}
+	defer w.Close()
+	if err := w.ConfigureDevice(wgIface, *cfg); err != nil {
+		return fmt.Errorf("failed to apply config: %w", err)
+	}
+	return nil
+}
+
+// TeardownWG удаляет WireGuard интерфейс и все маршруты.
+func TeardownWG() error {
+	teardownTunnelRoutes()
+	link, err := netlink.LinkByName(wgIface)
+	if err != nil {
+		return nil
+	}
+	return netlink.LinkDel(link)
+}
+
+// teardownTunnelRoutes удаляет маршруты туннеля.
+func teardownTunnelRoutes() {
+	for _, cidr := range []string{"0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"} {
+		_, dst, _ := net.ParseCIDR(cidr)
+		_ = netlink.RouteDel(&netlink.Route{Dst: dst})
+	}
+}
+
+// parseIPNet парсит IP с маской (CIDR) или bare IP с /32 или /128.
+func parseIPNet(s string) (*net.IPNet, error) {
+	s = strings.TrimSpace(s)
+	if strings.Contains(s, "/") {
+		_, ipnet, err := net.ParseCIDR(s)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse CIDR %q: %w", s, err)
+		}
+		return ipnet, nil
+	}
+	ip := net.ParseIP(s)
+	if ip == nil {
+		return nil, fmt.Errorf("некорректный IP %q", s)
+	}
+	var mask net.IPMask
+	if ip.To4() != nil {
+		mask = net.CIDRMask(32, 32)
+	} else {
+		mask = net.CIDRMask(128, 128)
+	}
+	return &net.IPNet{IP: ip, Mask: mask}, nil
 }
 
 // newSwitchProfileSignal creates a new switch profile signal.

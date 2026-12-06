@@ -45,7 +45,7 @@ func LogFilePath(profile string) string {
 	return filepath.Join(PidFilesDir(), "qwdtt-"+profile+".log")
 }
 
-func listLogProfileNames() []string {
+func ListLogProfileNames() []string {
 	dir := PidFilesDir()
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -178,13 +178,40 @@ func IsAutoSwitchDaemon() bool {
 func IsDaemonRunning(profile string) bool {
 	pidStr, err := os.ReadFile(PidFilePath(profile))
 	if err != nil {
-		return false
+		// Fallback: check via pgrep in case PID file was cleaned up
+		return isProcessRunningByName(profile)
 	}
 	pid, err := strconv.Atoi(strings.TrimSpace(string(pidStr)))
 	if err != nil {
 		return false
 	}
 	return isProcessAlive(pid)
+}
+
+// isProcessRunningByName checks if any qwdtt process contains the profile name in cmdline.
+func isProcessRunningByName(profile string) bool {
+	cmd := exec.Command("pgrep", "-f", "qwdtt")
+	output, err := cmd.Output()
+	if err != nil {
+		return false
+	}
+	pids := strings.Split(strings.TrimSpace(string(output)), "\n")
+	selfPID := fmt.Sprintf("%d", os.Getpid())
+	for _, pid := range pids {
+		pid = strings.TrimSpace(pid)
+		if pid == "" || pid == selfPID {
+			continue
+		}
+		cmdlinePath := fmt.Sprintf("/proc/%s/cmdline", pid)
+		cmdlineData, err := os.ReadFile(cmdlinePath)
+		if err != nil {
+			continue
+		}
+		if strings.Contains(string(cmdlineData), profile) {
+			return true
+		}
+	}
+	return false
 }
 
 func initSignalHandler(done chan struct{}, sigCh chan os.Signal) {

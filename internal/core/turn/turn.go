@@ -62,6 +62,19 @@ func parseTurnHosts(s string) []string {
 	return hosts
 }
 
+// turnURLsToAddresses converts turn_server.urls from VK response to host:port.
+func turnURLsToAddresses(urls []string) []string {
+	var addresses []string
+	for _, urlStr := range urls {
+		clean := strings.Split(strings.TrimSpace(urlStr), "?")[0]
+		address := strings.TrimPrefix(strings.TrimPrefix(clean, "turn:"), "turns:")
+		if address != "" {
+			addresses = append(addresses, address)
+		}
+	}
+	return addresses
+}
+
 // turnTarget is where and how to connect to a TURN relay for one session.
 type turnTarget struct {
 	Addr      string // host:port for dial and for turn.ClientConfig
