@@ -265,9 +265,7 @@ func subscriptionEntryToProfile(entry SubscriptionEntry, subName string) (profil
 			hashes = append(hashes, h)
 		}
 	}
-	if len(hashes) == 0 {
-		return profile.ProfileData{}, fmt.Errorf("профиль %q: hashes обязателен", entry.Name)
-	}
+	// Hashes are optional — a profile may be created without them.
 
 	workers := entry.Workers
 	if workers <= 0 && entry.WorkersPerHash > 0 {
@@ -397,4 +395,22 @@ func normalizeImportName(name string) string {
 	}, name)
 	name = strings.Trim(name, "-")
 	return name
+}
+
+// SubscriptionNameFromURL fetches the subscription JSON from url and returns
+// the subscription name declared in it (subscriptionName or groupName field).
+// Useful for `qwdtt sub add <url>` where the name is not given explicitly.
+func SubscriptionNameFromURL(url string) (string, error) {
+	data, err := fetchSubscriptionJSON(url)
+	if err != nil {
+		return "", err
+	}
+	parsed, err := parseSubscriptionJSON(data)
+	if err != nil {
+		return "", err
+	}
+	if parsed.SubscriptionName != "" {
+		return parsed.SubscriptionName, nil
+	}
+	return parsed.GroupName, nil
 }

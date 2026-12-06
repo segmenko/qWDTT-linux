@@ -22,6 +22,49 @@ const WorkersPerGroup = workersPerGroup
 
 const allocateGateInterval = 100 * time.Millisecond
 
+// cloneStringSlice копирует срез строк.
+func cloneStringSlice(in []string) []string {
+	if in == nil {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
+// quotaRetryDelay — пауза после «Allocation Quota Reached» (486).
+// 2 → 4 → 8 → 16 → 30 с плюс разброс, чтобы после обновления кредов
+// потоки не ломились разом.
+func quotaRetryDelay(streak int) time.Duration {
+	if streak < 1 {
+		streak = 1
+	}
+	d := 2 * time.Second
+	for i := 1; i < streak && d < 30*time.Second; i++ {
+		d *= 2
+	}
+	if d > 30*time.Second {
+		d = 30 * time.Second
+	}
+	return d + time.Duration(rand.Intn(1000))*time.Millisecond
+}
+
+// workerRetryDelay — пауза перед повтором упавшего потока: 0,5 с с
+// удвоением до 8 с плюс разброс, чтобы потоки не ломились разом.
+func workerRetryDelay(attempt int) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	d := 500 * time.Millisecond
+	for i := 1; i < attempt && d < 8*time.Second; i++ {
+		d *= 2
+	}
+	if d > 8*time.Second {
+		d = 8 * time.Second
+	}
+	return d + time.Duration(rand.Intn(500))*time.Millisecond
+}
+
 // ParseHashes парсит строку хешей.
 func ParseHashes(raw string) []string {
 	var result []string
@@ -125,8 +168,48 @@ func WorkerGroup(
 	var configRequestInFlight int32
 	var wg sync.WaitGroup
 	var credsMu sync.RWMutex
+	var refreshMu sync.Mutex
+	var lastCredRefresh atomic.Int64
 
-	credsSnapshot := creds.Credentials{
+	var credsSnapshot creds.Credentials
+
+	refreshCreds := func(reason string) bool {
+		refreshMu.Lock()
+		defer refreshMu.Unlock()
+
+		now := time.Now().Unix()
+		// При исчерпании квоты TURN (486) старые креды уже мертвы — обновляем их
+		// принудительно, игнорируя общий cooldown, чтобы не крутиться с мёртвыми кредами.
+		force := strings.Contains(reason, "quota")
+		if !force {
+			last := lastCredRefresh.Load()
+			if last > 0 && now-last < 15 {
+				log.Printf("[TURN] Креды уже обновлялись %d сек назад, ждём следующий retry (%s)", now-last, reason)
+				return false
+			}
+		}
+
+		creds.GetStreamCache(credStreamID).Invalidate(credStreamID)
+		u, p, urls, refreshErr := creds.GetCreds(ctx, hash, credStreamID, tp, deviceID)
+		if refreshErr != nil {
+			log.Printf("[TURN] Не удалось обновить креды после %s: %v", reason, refreshErr)
+			return false
+		}
+
+		credsMu.Lock()
+		credsSnapshot = creds.Credentials{
+			User:          u,
+			Pass:          p,
+			TurnURLs:      urls,
+			CacheStreamID: credStreamID,
+		}
+		credsMu.Unlock()
+		lastCredRefresh.Store(time.Now().Unix())
+		log.Printf("[TURN] Креды обновлены после %s, TURN urls=%d", reason, len(urls))
+		return true
+	}
+
+	credsSnapshot = creds.Credentials{
 		User:          user,
 		Pass:          pass,
 		TurnURLs:      turnURLs,
@@ -155,6 +238,7 @@ func WorkerGroup(
 
 			shouldGetConfig := getConfig
 			attempt := 0
+			quotaStreak := 0
 
 			for {
 				if ctx.Err() != nil {
@@ -172,6 +256,7 @@ func WorkerGroup(
 
 				credsMu.RLock()
 				cs := credsSnapshot
+				cs.TurnURLs = cloneStringSlice(credsSnapshot.TurnURLs)
 				credsMu.RUnlock()
 
 				sessStarted := time.Now()
@@ -189,6 +274,7 @@ func WorkerGroup(
 				}
 
 				var errStr, errStrLower string
+				var isTurnQuota bool
 				if sessErr != nil {
 					if ctx.Err() != nil {
 						return
@@ -203,9 +289,39 @@ func WorkerGroup(
 					}
 
 					attempt++
-					if strings.Contains(errStrLower, "quota") || strings.Contains(errStr, "486") {
-						log.Printf("[ВОРКЕР #%d] [TURN] Квота relay исчерпана: %s", wid, errStr)
+					isTurnQuota = strings.Contains(errStrLower, "quota") || strings.Contains(errStr, "486")
+					turnAllocAttrMissing := strings.Contains(errStrLower, "turn allocate") &&
+						strings.Contains(errStrLower, "attribute not found")
+					turnCredRefreshNeeded := !isTurnQuota && (turnAllocAttrMissing ||
+						strings.Contains(errStrLower, "turn allocate auth") ||
+						strings.Contains(errStrLower, "invalid credential") ||
+						strings.Contains(errStrLower, "stale nonce") ||
+						strings.Contains(errStrLower, "allocation mismatch") ||
+						strings.Contains(errStrLower, "error 508"))
+					if isTurnQuota {
+						quotaStreak++
+						log.Printf("[ВОРКЕР #%d] [TURN] Квота relay исчерпана (%d-й раз подряд), повтор через %v: %s", wid, quotaStreak, quotaRetryDelay(quotaStreak).Truncate(time.Second), errStr)
+						if quotaStreak >= 2 && tp.VkAuthMode != "account" {
+							refreshCreds("TURN quota")
+						}
+						select {
+						case <-time.After(quotaRetryDelay(quotaStreak)):
+						case <-ctx.Done():
+							return
+						}
+						continue
+					} else if turnAllocAttrMissing {
+						log.Printf("[ВОРКЕР #%d] [TURN] Allocate вернул неполный ответ, обновляем TURN-креды и повторяем (попытка %d): %s", wid, attempt, errStr)
+						refreshCreds("TURN Allocate attribute-not-found")
+						quotaStreak = 0
+						continue
+					} else if turnCredRefreshNeeded {
+						log.Printf("[ВОРКЕР #%d] [TURN] Ошибка allocation/кредов, обновляем TURN-креды и повторяем (попытка %d): %s", wid, attempt, errStr)
+						refreshCreds("TURN allocation error")
+						quotaStreak = 0
+						continue
 					} else {
+						quotaStreak = 0
 						log.Printf("[ВОРКЕР #%d] Ошибка (попытка %d): %s", wid, attempt, errStr)
 					}
 
@@ -223,10 +339,12 @@ func WorkerGroup(
 				if time.Since(sessStarted) > 60*time.Second {
 					attempt = 1
 				}
-
-				retryDelay := time.Duration(5+rand.Intn(11)) * time.Second
-				if strings.Contains(errStrLower, "quota") || strings.Contains(errStr, "486") {
-					retryDelay = time.Duration(30+rand.Intn(31)) * time.Second
+				if !isTurnQuota {
+					quotaStreak = 0
+				}
+				retryDelay := workerRetryDelay(attempt)
+				if isTurnQuota {
+					retryDelay = quotaRetryDelay(quotaStreak)
 				} else if strings.Contains(errStrLower, "broken pipe") ||
 					strings.Contains(errStrLower, "connection reset by peer") ||
 					strings.Contains(errStrLower, "unexpected eof") {

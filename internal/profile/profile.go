@@ -12,18 +12,20 @@ import (
 )
 
 type ProfileData struct {
-	PeerAddr     string   `json:"peer"`
-	Password     string   `json:"password"`
-	Hashes       []string `json:"hashes"`
-	Listen       string   `json:"listen,omitempty"`
-	TurnHosts    []string `json:"turn,omitempty"`
-	TurnPort     string   `json:"turnPort,omitempty"`
-	Workers      int      `json:"workers,omitempty"`
-	DeviceID     string   `json:"device_id,omitempty"`
-	Priority     int      `json:"priority,omitempty"`
-	LinkFile     string   `json:"link_file,omitempty"`
-	Groups       []string `json:"groups,omitempty"`
-	Subscription string   `json:"subscription,omitempty"`
+	PeerAddr       string   `json:"peer"`
+	Password       string   `json:"password"`
+	Hashes         []string `json:"hashes"`
+	Listen         string   `json:"listen,omitempty"`
+	TurnHosts      []string `json:"turn,omitempty"`
+	TurnPort       string   `json:"turnPort,omitempty"`
+	Workers        int      `json:"workers,omitempty"`
+	DeviceID       string   `json:"device_id,omitempty"`
+	Priority       int      `json:"priority,omitempty"`
+	LinkFile       string   `json:"link_file,omitempty"`
+	Groups         []string `json:"groups,omitempty"`
+	Subscription   string   `json:"subscription,omitempty"`
+	VkAuthMode     string   `json:"vk_auth_mode,omitempty"`
+	TeamsCacheFile string   `json:"teams_cache_file,omitempty"`
 }
 
 func profilePath(name string) string {
@@ -206,4 +208,66 @@ func RenameProfile(oldName, newName string) error {
 
 func ProfilePath(name string) string {
 	return profilePath(name)
+}
+
+// listProfilesDir returns profile names from a directory.
+func listProfilesDir(dir string) []string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		names = append(names, strings.TrimSuffix(e.Name(), ".json"))
+	}
+	return names
+}
+
+// ListProfileNames returns names of enabled profiles (regular + read-only).
+func ListProfileNames() []string {
+	var names []string
+	names = append(names, listProfilesDir(filepath.Join(config.ConfigDir(), "profiles"))...)
+	names = append(names, listProfilesDir(filepath.Join(config.ConfigDir(), "ro-profiles"))...)
+
+	var enabled []string
+	for _, name := range names {
+		if IsProfileEnabled(name) {
+			enabled = append(enabled, name)
+		}
+	}
+	return enabled
+}
+
+// ListAllProfileNames returns names of all profiles (enabled and disabled).
+func ListAllProfileNames() []string {
+	var names []string
+	names = append(names, listProfilesDir(filepath.Join(config.ConfigDir(), "profiles"))...)
+	names = append(names, listProfilesDir(filepath.Join(config.ConfigDir(), "ro-profiles"))...)
+	return names
+}
+
+// ListDisabledProfileNames returns names of disabled profiles.
+func ListDisabledProfileNames() []string {
+	var names []string
+	all := ListAllProfileNames()
+	for _, name := range all {
+		if !IsProfileEnabled(name) {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// ListReadOnlyProfileNames returns names of read-only profiles.
+func ListReadOnlyProfileNames() []string {
+	dir := filepath.Join(config.ConfigDir(), "ro-profiles")
+	return listProfilesDir(dir)
+}
+
+// ListNonReadOnlyProfileNames returns names of non-read-only (user-managed) profiles.
+func ListNonReadOnlyProfileNames() []string {
+	return listProfilesDir(filepath.Join(config.ConfigDir(), "profiles"))
 }

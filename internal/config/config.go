@@ -153,6 +153,11 @@ func readSplitCfgFull(profile string) (bl, blFile string, splitRoutes []string, 
 	return cfg.BlackList, cfg.BlackListFile, cfg.SplitRoutes, cfg.BlackListMtime, cfg.BlackListDomains
 }
 
+// ReadSplitCfgFull is the exported version of readSplitCfgFull.
+func ReadSplitCfgFull(profile string) (bl, blFile string, splitRoutes []string, blMtime int64, appliedDomains []string) {
+	return readSplitCfgFull(profile)
+}
+
 func removeSplitCfg(profile string) {
 	_ = os.Remove(splitCfgPath(profile))
 }

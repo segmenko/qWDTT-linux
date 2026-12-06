@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +15,8 @@ import (
 
 	"github.com/qwdtt/qwdtt/internal/core/creds"
 	"github.com/qwdtt/qwdtt/internal/core/stats"
+	"github.com/qwdtt/qwdtt/internal/core/tun"
+	"github.com/qwdtt/qwdtt/internal/core/vkteams"
 	"github.com/qwdtt/qwdtt/internal/core/wrap"
 )
 
@@ -69,12 +72,15 @@ type Config struct {
 	NoDTLS        bool
 	Transport     string
 	RawPort       string
+	VkAuthMode    string
+	TeamsCacheFile string
 }
 
 // Core — runtime controller ядра.
 type Core struct {
 	cfg               Config
 	cancel            context.CancelFunc
+	ctx               context.Context
 	pauseFlag         int32
 	CaptchaResultChan chan string
 	captchaMode       atomic.Value
@@ -83,6 +89,13 @@ type Core struct {
 	turnIPsMu         sync.Mutex
 	turnIPs           []string
 	vkAuthPassed      int32
+
+	wrapKey   []byte
+	tp        *creds.TurnParams
+	localConn net.PacketConn
+	localPort string
+	stats     *stats.Stats
+	rawTunFD  *os.File
 }
 
 // New создаёт Core.
@@ -95,6 +108,16 @@ func New(cfg Config) (*Core, error) {
 	}
 	if cfg.Workers <= 0 {
 		cfg.Workers = 9
+	}
+	if cfg.VkAuthMode == "" {
+		cfg.VkAuthMode = "teams"
+	}
+	if cfg.VkAuthMode == "teams" {
+		if cfg.Workers > vkteams.TEAMS_MAX_WORKERS {
+			cfg.Workers = vkteams.TEAMS_MAX_WORKERS
+		}
+	} else if cfg.Workers > 108 {
+		cfg.Workers = 108
 	}
 	if cfg.Mode == "" {
 		cfg.Mode = "tun"
@@ -130,13 +153,18 @@ func (c *Core) Start() (<-chan Event, error) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	c.ctx = ctx
 	c.cancel = cancel
 
 	if c.cfg.PeerAddr == "" {
 		cancel()
 		return nil, fmt.Errorf("PeerAddr is required")
 	}
-	if len(c.cfg.Hashes) == 0 {
+	if c.cfg.VkAuthMode == "teams" {
+		if len(c.cfg.Hashes) == 0 {
+			c.cfg.Hashes = []string{vkteams.TEAMS_LINK_PLACEHOLDER}
+		}
+	} else if len(c.cfg.Hashes) == 0 {
 		cancel()
 		return nil, fmt.Errorf("Hashes are required")
 	}
@@ -175,9 +203,12 @@ func (c *Core) Start() (<-chan Event, error) {
 		return nil, fmt.Errorf("derive wrap key: %w", err)
 	}
 
-	_ = wrapKey
+	c.wrapKey = wrapKey
 
 	maxWorkers := 108
+	if c.cfg.VkAuthMode == "teams" {
+		maxWorkers = vkteams.TEAMS_MAX_WORKERS
+	}
 	n := c.cfg.Workers
 	if n > maxWorkers {
 		n = maxWorkers
@@ -188,17 +219,19 @@ func (c *Core) Start() (<-chan Event, error) {
 	n = (n / 9) * 9
 
 	tp := &creds.TurnParams{
-		Hosts:     c.cfg.TurnHosts,
-		Port:      c.cfg.TurnPort,
-		Hashes:    c.cfg.Hashes,
-		WrapKey:   wrapKey,
-		ObfsMode:  "audio",
-		NoDTLS:    c.cfg.NoDTLS || c.cfg.RawMode,
-		RawMode:   c.cfg.RawMode,
-		Transport: c.cfg.Transport,
+		Hosts:         c.cfg.TurnHosts,
+		Port:          c.cfg.TurnPort,
+		Hashes:        c.cfg.Hashes,
+		WrapKey:       wrapKey,
+		ObfsMode:      "audio",
+		NoDTLS:        c.cfg.NoDTLS || c.cfg.RawMode,
+		RawMode:       c.cfg.RawMode,
+		Transport:     c.cfg.Transport,
+		VkAuthMode:    c.cfg.VkAuthMode,
+		TeamsCacheFile: c.cfg.TeamsCacheFile,
 	}
 
-	_ = tp
+	c.tp = tp
 
 	var localConn net.PacketConn
 	var localPort string
@@ -231,7 +264,20 @@ func (c *Core) Start() (<-chan Event, error) {
 	_ = localConn
 	_ = localPort
 
+	c.localConn = localConn
+	c.localPort = localPort
+
+	if c.cfg.RawMode {
+		tunFd, err := tun.CreateRawTUN(tun.RawIfaceName)
+		if err != nil {
+			cancel()
+			return nil, fmt.Errorf("create raw tun: %w", err)
+		}
+		c.rawTunFD = tunFd
+	}
+
 	stats := stats.NewStats()
+	c.stats = stats
 	emitCaptchaRequest := func(mode, redirectURI, sessionToken string) {
 		c.emit(Event{Type: EventEvent, Name: "captcha_required", Data: mode + "|" + redirectURI + "|" + sessionToken})
 	}
@@ -272,8 +318,8 @@ func (c *Core) Start() (<-chan Event, error) {
 	c.emit(Event{Type: EventState, Status: "connecting"})
 
 	go func() {
-		defer close(c.events)
-		defer cancel()
+		<-ctx.Done()
+		close(c.events)
 	}()
 
 	return c.events, nil
@@ -374,4 +420,54 @@ func (c *Core) GetTurnIPs() []string {
 	result := make([]string, len(c.turnIPs))
 	copy(result, c.turnIPs)
 	return result
+}
+
+// GetWrapKey возвращает выведенный WRAP-ключ.
+func (c *Core) GetWrapKey() []byte {
+	return c.wrapKey
+}
+
+// GetTurnParams возвращает параметры TURN.
+func (c *Core) GetTurnParams() *creds.TurnParams {
+	return c.tp
+}
+
+// GetLocalConn возвращает локальный UDP-слушатель.
+func (c *Core) GetLocalConn() net.PacketConn {
+	return c.localConn
+}
+
+// GetLocalPort возвращает локальный порт слушателя.
+func (c *Core) GetLocalPort() string {
+	return c.localPort
+}
+
+// GetCtx возвращает контекст ядра.
+func (c *Core) GetCtx() context.Context {
+	return c.ctx
+}
+
+// GetStats возвращает статистику ядра.
+func (c *Core) GetStats() *stats.Stats {
+	return c.stats
+}
+
+// GetPauseFlag возвращает указатель на флаг паузы.
+func (c *Core) GetPauseFlag() *int32 {
+	return &c.pauseFlag
+}
+
+// GetRawTunFD возвращает файловый дескриптор raw TUN интерфейса (для raw-режима).
+func (c *Core) GetRawTunFD() *os.File {
+	return c.rawTunFD
+}
+
+// EmitRunning эмитит событие о том, что туннель активен.
+func (c *Core) EmitRunning() {
+	c.emit(Event{Type: EventState, Status: "running"})
+}
+
+// EmitDisconnected эмитит событие об отключении.
+func (c *Core) EmitDisconnected() {
+	c.emit(Event{Type: EventState, Status: "disconnected"})
 }
