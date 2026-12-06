@@ -1,5 +1,9 @@
 # qWDTT-linux
 
+## ⚠️ Статус проекта
+Статус на 2026-12-06: не удалось сделать стабильное обновление кредитов и получение конфигураций интерфейсов TUN/TAP. Оказалось недостаточно ресурсов для адаптации под такой динамичный протокол. Навряд ли я серьёзно вернусь к этому проекту. Однако репозиторий открыт для пул-реквестов. 
+Спасибо всем, кому пригодился qWDTT-linux!
+
 [![GitHub release](https://img.shields.io/github/v/release/segmenko/qWDTT-linux?display_name=tag)](https://github.com/segmenko/qWDTT-linux/releases)
 [![GitHub stars](https://img.shields.io/github/stars/segmenko/qWDTT-linux?style=flat)](https://github.com/segmenko/qWDTT-linux/stargazers)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
