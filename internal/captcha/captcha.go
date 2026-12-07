@@ -21,12 +21,22 @@ type CaptchaSocket struct {
 	solveCh  chan string
 	closed   bool
 	router   atomic.Pointer[corenet.Router]
+	mode     atomic.Value // string: "tun" / "socks" / "raw"
+	socksPort atomic.Int64
 }
 
 func NewCaptchaSocket(profile string) *CaptchaSocket {
 	return &CaptchaSocket{
 		path:    daemon.SocketPath(profile),
 		solveCh: make(chan string, 1),
+	}
+}
+
+// SetStatus records the connection mode and SOCKS5 port served over STATUS.
+func (cs *CaptchaSocket) SetStatus(mode string, socksPort int) {
+	cs.mode.Store(mode)
+	if socksPort > 0 {
+		cs.socksPort.Store(int64(socksPort))
 	}
 }
 
@@ -87,6 +97,16 @@ func (cs *CaptchaSocket) handleConn(conn net.Conn) {
 				fmt.Fprintf(conn, "%s\n", d)
 			}
 			fmt.Fprintf(conn, "END_BL\n")
+			break
+		}
+		if line == "STATUS" {
+			mode, _ := cs.mode.Load().(string)
+			if mode == "" {
+				mode = "tun"
+			}
+			fmt.Fprintf(conn, "MODE %s\n", mode)
+			fmt.Fprintf(conn, "SOCKS_PORT %d\n", cs.socksPort.Load())
+			fmt.Fprintf(conn, "END_STATUS\n")
 			break
 		}
 	}

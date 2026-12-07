@@ -91,6 +91,13 @@ func (dm *DaemonManager) DaemonProfileName() string {
 }
 
 func (dm *DaemonManager) Start() (*os.Process, bool, error) {
+	// In the parent process: truncate the log file so each new
+	// connection session starts with a clean log (old sessions'
+	// entries are discarded).
+	if !daemon.WasReborn() {
+		_ = os.Truncate(LogFilePath(dm.DaemonProfileName()), 0)
+	}
+
 	dm.daemonCtx = &daemon.Context{
 		PidFileName: PidFilePath(dm.DaemonProfileName()),
 		PidFilePerm: 0o644,

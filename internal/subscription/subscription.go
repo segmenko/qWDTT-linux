@@ -385,16 +385,7 @@ func ApplySubscription(subName, url string) (created []string, removed []string,
 }
 
 func normalizeImportName(name string) string {
-	name = strings.TrimSpace(name)
-	name = utils.TransliterateCyrillic(name)
-	name = strings.Map(func(r rune) rune {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
-			return r
-		}
-		return '-'
-	}, name)
-	name = strings.Trim(name, "-")
-	return name
+	return utils.NormalizeImportName(name)
 }
 
 // SubscriptionNameFromURL fetches the subscription JSON from url and returns

@@ -6,78 +6,118 @@ on:
       - "v*"
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
+    name: Build linux/${{ matrix.goarch }}
     runs-on: ubuntu-latest
+
     strategy:
+      fail-fast: false
       matrix:
         include:
           - goarch: amd64
-            tar_suffix: amd64
           - goarch: arm64
-            tar_suffix: arm64
+
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache: true
 
       - name: Extract version
         id: version
-        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="dev-${GITHUB_SHA::7}"
+          fi
+
+          echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Build binary
+        env:
+          GOOS: linux
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: 0
+          VERSION: ${{ steps.version.outputs.VERSION }}
         run: |
-          CGO_ENABLED=0 GOOS=linux GOARCH=${{ matrix.goarch }} \
-          go build -trimpath -ldflags="-s -w -X main.version=${{ steps.version.outputs.VERSION }}" \
-          -o qwdtt
+          go build \
+            -mod=vendor \
+            -trimpath \
+            -ldflags="-s -w -X main.version=${VERSION}" \
+            -o qwdtt \
+            ./cmd/qwdtt
 
       - name: Create tarball
         run: |
-          mkdir -p "qwdtt-linux-${{ matrix.tar_suffix }}/completions"
-          cp qwdtt "qwdtt-linux-${{ matrix.tar_suffix }}/"
-          cp completions/qwdtt.bash "qwdtt-linux-${{ matrix.tar_suffix }}/completions/"
-          cp completions/qwdtt.fish "qwdtt-linux-${{ matrix.tar_suffix }}/completions/"
-          tar -czf "qwdtt-linux-${{ matrix.tar_suffix }}.tar.gz" \
-            "qwdtt-linux-${{ matrix.tar_suffix }}"
+          DIST="qwdtt-linux-${{ matrix.goarch }}"
+
+          mkdir -p "$DIST/completions"
+
+          cp qwdtt "$DIST/"
+          cp completions/qwdtt.bash "$DIST/completions/"
+          cp completions/qwdtt.fish "$DIST/completions/"
+
+          tar -czf "${DIST}.tar.gz" "$DIST"
 
       - name: Upload tarball artifact
         uses: actions/upload-artifact@v4
         with:
-          name: tarball-${{ matrix.tar_suffix }}
-          path: "qwdtt-linux-${{ matrix.tar_suffix }}.tar.gz"
+          name: tarball-${{ matrix.goarch }}
+          path: qwdtt-linux-${{ matrix.goarch }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Upload raw binary artifact
         uses: actions/upload-artifact@v4
         with:
-          name: binary-${{ matrix.tar_suffix }}
+          name: binary-${{ matrix.goarch }}
           path: qwdtt
+          if-no-files-found: error
+          retention-days: 7
 
-  checksums:
+  release:
+    name: Create GitHub Release
     needs: build
     runs-on: ubuntu-latest
+
+    if: startsWith(github.ref, 'refs/tags/v')
+
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
           path: artifacts
 
-      - name: Rename raw binaries and verify tarballs
+      - name: Prepare release files
         run: |
-          cd artifacts
-          cp binary-amd64/qwdtt qwdtt-amd64
-          cp binary-arm64/qwdtt qwdtt-arm64
-          cp tarball-amd64/*.tar.gz .
-          cp tarball-arm64/*.tar.gz .
-          ls -la *.tar.gz qwdtt-*
+          mkdir -p release
 
-      - name: Generate checksums
-        run: |
-          cd artifacts
-          sha256sum *.tar.gz qwdtt-* > checksums.txt
+          cp artifacts/binary-amd64/qwdtt release/qwdtt-linux-amd64
+          cp artifacts/binary-arm64/qwdtt release/qwdtt-linux-arm64
+
+          cp artifacts/tarball-amd64/*.tar.gz release/
+          cp artifacts/tarball-arm64/*.tar.gz release/
+
+          cd release
+
+          sha256sum * > checksums.txt
+
+          echo "Release files:"
+          ls -lh
+
+          echo "Checksums:"
           cat checksums.txt
 
       - name: Create GitHub Release
@@ -86,8 +126,10 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: Release ${{ github.ref_name }}
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
-            artifacts/*.tar.gz
-            artifacts/qwdtt-amd64
-            artifacts/qwdtt-arm64
-            artifacts/checksums.txt
+            release/qwdtt-linux-amd64
+            release/qwdtt-linux-arm64
+            release/qwdtt-linux-amd64.tar.gz
+            release/qwdtt-linux-arm64.tar.gz
+            release/checksums.txt
