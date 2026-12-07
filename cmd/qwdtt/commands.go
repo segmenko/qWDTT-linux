@@ -18,8 +18,6 @@ import (
 	"github.com/qwdtt/qwdtt/internal/captcha"
 	"github.com/qwdtt/qwdtt/internal/config"
 	"github.com/qwdtt/qwdtt/internal/connect"
-	"github.com/qwdtt/qwdtt/internal/core/creds"
-	"github.com/qwdtt/qwdtt/internal/core/vkteams"
 	"github.com/qwdtt/qwdtt/internal/daemon"
 	"github.com/qwdtt/qwdtt/internal/notify"
 	"github.com/qwdtt/qwdtt/internal/profile"
@@ -71,6 +69,9 @@ Connect Flags:
   -socks-port PORT, -socks-user USER, -socks-password PASS
   -pub|--public, -listen ADDR, -raw-port PORT, -transport udp|tcp
   -log, -bl DOMAINS, -bl-file PATH
+  -notls, -obfs MODE (audio|video|unified), -go-client-binary PATH
+  -vk-auth MODE (anonymous|account|teams), -vk-anon-path MODE (vkcalls|legacy)
+  -vk-creds-file PATH, -teams-cache PATH
 `
 
 var fullUsage = `qWDTT-linux v%s - VPN client via TURN servers
@@ -402,7 +403,7 @@ func cmdRemove(args []string, stdout io.Writer) error {
 	yes := false
 	var names []string
 	for _, a := range args {
-		if a == "-y" || a == "--yes" {
+		if n := strings.TrimLeft(a, "-"); strings.HasPrefix(a, "-") && (n == "y" || n == "yes") {
 			yes = true
 		} else {
 			names = append(names, a)
@@ -571,6 +572,26 @@ func cmdList(args []string, stdout io.Writer) error {
 
 	// Read read-only profiles
 	readProfilesFromDir(roProfilesDir, true)
+
+	// If the autoswitch daemon is running, mark its current profile as active
+	// with the daemon's mode (and SOCKS5 port for socks mode).
+	if ad, ok := runningDetails["autoswitch"]; ok {
+		if cur := config.GetAutoswitchCurrentProfile(); cur != "" {
+			markCurrent := func(src []profileInfo) []profileInfo {
+				for i := range src {
+					if src[i].name == cur {
+						src[i].active = true
+						src[i].mode = ad.Mode
+						src[i].socksPort = ad.SocksPort
+					}
+				}
+				return src
+			}
+			regularProfiles = markCurrent(regularProfiles)
+			readOnlyProfiles = markCurrent(readOnlyProfiles)
+			subscriptionProfiles = markCurrent(subscriptionProfiles)
+		}
+	}
 
 	// Parse filter flags and positional group arguments
 	fs := flag.NewFlagSet("list", flag.ExitOnError)
@@ -1043,17 +1064,14 @@ func cmdConnect(args []string, stdout, stderr io.Writer) error {
 		MTU:            1280,
 		Mode:           "tun",
 		SocksPort:      9050,
-		RawPort:        56003,
 		Transport:      "udp",
 		CaptchaMode:    "auto",
 		DNS:            "yandex",
 		LogFlag:        false,
 		AutoStop:       false,
 		AutoSwitch:     false,
-		VkAuthMode:     "teams",
-		TeamsCacheFile: "",
-		VkAnonPath:     "vkcalls",
-		VkCredsFile:    "",
+		GoClientBinary: "",
+		ObfsMode:       "audio",
 	}
 
 	var profileName string
@@ -1062,42 +1080,53 @@ func cmdConnect(args []string, stdout, stderr io.Writer) error {
 	i := 0
 	for i < len(args) {
 		arg := args[i]
-		switch {
-		case arg == "-workers" || arg == "--workers":
+		// Match flags by trimmed name, so both -flag and --flag are accepted.
+		name := strings.TrimLeft(arg, "-")
+		if !strings.HasPrefix(arg, "-") || name == "" {
+			if profileName == "" {
+				profileName = arg
+			} else {
+				positionalDomains = append(positionalDomains, arg)
+			}
+			i++
+			continue
+		}
+		switch name {
+		case "workers":
 			i++
 			if i >= len(args) {
 				return errors.New("-workers requires a value")
 			}
 			fmt.Sscanf(args[i], "%d", &params.Workers)
-		case arg == "-mtu" || arg == "--mtu":
+		case "mtu":
 			i++
 			if i >= len(args) {
 				return errors.New("-mtu requires a value")
 			}
 			fmt.Sscanf(args[i], "%d", &params.MTU)
-		case arg == "-hashes" || arg == "--hashes":
+		case "hashes":
 			i++
 			if i >= len(args) {
 				return errors.New("-hashes requires a value")
 			}
 			params.Hashes = args[i]
-		case arg == "-dns" || arg == "--dns":
+		case "dns":
 			i++
 			if i >= len(args) {
 				return errors.New("-dns requires a value")
 			}
 			params.DNS = args[i]
-		case arg == "-captcha" || arg == "--captcha":
+		case "captcha":
 			i++
 			if i >= len(args) {
 				return errors.New("-captcha requires a value")
 			}
 			params.CaptchaMode = args[i]
-		case arg == "-auto-switch" || arg == "--auto-switch":
+		case "auto-switch":
 			params.AutoSwitch = true
-		case arg == "-toggle" || arg == "--toggle":
+		case "toggle":
 			params.AutoStop = true
-		case arg == "-timeout" || arg == "--timeout":
+		case "timeout":
 			i++
 			if i >= len(args) {
 				return errors.New("-timeout requires a value")
@@ -1107,98 +1136,108 @@ func cmdConnect(args []string, stdout, stderr io.Writer) error {
 				return fmt.Errorf("invalid -timeout value: %w", err)
 			}
 			params.AutoSwitchTimeout = time.Duration(t) * time.Second
-		case arg == "-mode" || arg == "--mode":
+		case "mode":
 			i++
 			if i >= len(args) {
 				return errors.New("-mode requires a value")
 			}
 			params.Mode = args[i]
-		case arg == "-socks-port" || arg == "--socks-port":
+		case "socks-port":
 			i++
 			if i >= len(args) {
 				return errors.New("-socks-port requires a value")
 			}
-			fmt.Sscanf(args[i], "%d", &params.SocksPort)
-		case arg == "-socks-user" || arg == "--socks-user":
+			if _, err := fmt.Sscanf(args[i], "%d", &params.SocksPort); err != nil || params.SocksPort <= 0 || params.SocksPort > 65535 {
+				return fmt.Errorf("invalid -socks-port value %q", args[i])
+			}
+		case "socks-user":
 			i++
 			if i >= len(args) {
 				return errors.New("-socks-user requires a value")
 			}
 			params.SocksUser = args[i]
-		case arg == "-socks-password" || arg == "--socks-password":
+		case "socks-password":
 			i++
 			if i >= len(args) {
 				return errors.New("-socks-password requires a value")
 			}
 			params.SocksPass = args[i]
-		case arg == "-pub" || arg == "--public":
+		case "pub", "public":
 			params.SocksBindAddr = true
-		case arg == "-listen" || arg == "--listen":
+		case "listen":
 			i++
 			if i >= len(args) {
 				return errors.New("-listen requires a value")
 			}
 			params.SocksListen = args[i]
-		case arg == "-raw-port" || arg == "--raw-port":
+		case "raw-port":
 			i++
 			if i >= len(args) {
 				return errors.New("-raw-port requires a value")
 			}
-			fmt.Sscanf(args[i], "%d", &params.RawPort)
-		case arg == "-transport" || arg == "--transport":
+			params.RawPort = args[i]
+		case "transport":
 			i++
 			if i >= len(args) {
 				return errors.New("-transport requires a value")
 			}
 			params.Transport = args[i]
-		case arg == "-log" || arg == "--log":
+		case "log":
 			params.LogFlag = true
-		case arg == "-bl" || arg == "--black-list":
+		case "bl", "black-list":
 			i++
 			if i >= len(args) {
 				return errors.New("-bl requires a value")
 			}
 			params.BlackList = args[i]
-		case arg == "-bl-file" || arg == "--black-list-file":
+		case "bl-file", "black-list-file":
 			i++
 			if i >= len(args) {
 				return errors.New("-bl-file requires a value")
 			}
 			params.BlackListFile = args[i]
-		case arg == "-vk-auth" || arg == "--vk-auth":
+		case "go-client-binary":
+			i++
+			if i >= len(args) {
+				return errors.New("-go-client-binary requires a value")
+			}
+			params.GoClientBinary = args[i]
+		case "notls":
+			params.NoDTLS = true
+		case "obfs":
+			i++
+			if i >= len(args) {
+				return errors.New("-obfs requires a value")
+			}
+			params.ObfsMode = args[i]
+		case "vk-auth":
 			i++
 			if i >= len(args) {
 				return errors.New("-vk-auth requires a value")
 			}
 			params.VkAuthMode = args[i]
-		case arg == "-teams-cache" || arg == "--teams-cache":
-			i++
-			if i >= len(args) {
-				return errors.New("-teams-cache requires a value")
-			}
-			params.TeamsCacheFile = args[i]
-		case arg == "-vk-anon-path" || arg == "--vk-anon-path":
+		case "vk-anon-path":
 			i++
 			if i >= len(args) {
 				return errors.New("-vk-anon-path requires a value")
 			}
 			params.VkAnonPath = args[i]
-		case arg == "-vk-creds-file" || arg == "--vk-creds-file":
+		case "vk-creds-file":
 			i++
 			if i >= len(args) {
 				return errors.New("-vk-creds-file requires a value")
 			}
 			params.VkCredsFile = args[i]
-		case strings.HasPrefix(arg, "-"):
+		case "teams-cache":
+			i++
+			if i >= len(args) {
+				return errors.New("-teams-cache requires a value")
+			}
+			params.TeamsCacheFile = args[i]
+		default:
 			// Skip unknown flags with values
 			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 				i++
-			}
-		default:
-			if profileName == "" {
-				profileName = arg
-			} else {
-				positionalDomains = append(positionalDomains, arg)
 			}
 		}
 		i++
@@ -1214,16 +1253,6 @@ func cmdConnect(args []string, stdout, stderr io.Writer) error {
 			params.BlackList = strings.Join(positionalDomains, " ")
 		}
 	}
-
-	// Set global VK auth settings before connecting.
-	creds.SetVkAuthMode(params.VkAuthMode)
-	creds.SetVkAnonPath(params.VkAnonPath)
-	creds.SetVkCredsFile(params.VkCredsFile)
-	if params.TeamsCacheFile == "" {
-		params.TeamsCacheFile = filepath.Join(config.ConfigDir(), "teams_creds")
-	}
-	creds.SetTeamsCacheFile(params.TeamsCacheFile)
-	vkteams.SetTeamsCacheFile(params.TeamsCacheFile)
 
 	result, err := connect.Connect(params, stdout)
 	if err != nil {
@@ -1241,15 +1270,15 @@ func cmdDisconnect(args []string, stdout, stderr io.Writer) error {
 	yes := false
 
 	for _, arg := range args {
-		switch arg {
-		case "--all":
-			all = true
-		case "-y", "--yes":
-			yes = true
-		default:
-			if !strings.HasPrefix(arg, "-") {
-				profileName = arg
+		if strings.HasPrefix(arg, "-") {
+			switch strings.TrimLeft(arg, "-") {
+			case "all", "a":
+				all = true
+			case "y", "yes":
+				yes = true
 			}
+		} else {
+			profileName = arg
 		}
 	}
 
@@ -1367,7 +1396,7 @@ func cmdSwitch(stdout, stderr io.Writer) error {
 
 func cmdDebug(args []string, stdout, stderr io.Writer) error {
 	// Basic debug info
-	fmt.Fprintf(stdout, "qWDTT-linux v1.1.9 debug info:\n")
+	fmt.Fprintf(stdout, "qWDTT-linux v1.5.0 debug info:\n")
 	fmt.Fprintf(stdout, "  Config dir: %s\n", config.ConfigDir())
 	fmt.Fprintf(stdout, "  Active profile: %s\n", config.GetActiveProfile())
 	fmt.Fprintf(stdout, "  Autoswitch current: %s\n", config.GetAutoswitchCurrentProfile())
@@ -1399,16 +1428,16 @@ func cmdDebug(args []string, stdout, stderr io.Writer) error {
 }
 
 func cmdLog(args []string, stdout, stderr io.Writer) error {
-	numLines := 0
+	numLines := 40
 	follow := false
 
 	var positional []string
 	for _, a := range args {
 		if strings.HasPrefix(a, "-") {
-			switch a {
-			case "-f", "--follow":
+			switch strings.TrimLeft(a, "-") {
+			case "f", "follow":
 				follow = true
-			case "-n":
+			case "n":
 				// handled below
 			}
 		} else {
@@ -1418,7 +1447,7 @@ func cmdLog(args []string, stdout, stderr io.Writer) error {
 
 	// Parse -n value
 	for i, a := range args {
-		if a == "-n" && i+1 < len(args) {
+		if strings.TrimLeft(a, "-") == "n" && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 			fmt.Sscanf(args[i+1], "%d", &numLines)
 			break
 		}
@@ -1474,7 +1503,7 @@ func cmdShare(args []string, stdout io.Writer) error {
 	name := args[0]
 	useQwdtt := false
 	for _, a := range args[1:] {
-		if a == "-qwdtt" || a == "-q" {
+		if strings.TrimLeft(a, "-") == "qwdtt" || strings.TrimLeft(a, "-") == "q" {
 			useQwdtt = true
 		}
 	}
@@ -1520,7 +1549,7 @@ func cmdImport(args []string, stdout, stderr io.Writer) error {
 	path := args[0]
 	dryRun := false
 	for _, a := range args[1:] {
-		if a == "-dry-run" {
+		if strings.TrimLeft(a, "-") == "dry-run" {
 			dryRun = true
 		}
 	}
@@ -1651,22 +1680,23 @@ func cmdBl(args []string, stdout, stderr io.Writer) error {
 	i := 0
 	for i < len(flagArgs) {
 		arg := flagArgs[i]
-		switch {
-		case arg == "-file" || arg == "--file" || arg == "-f":
+		// Match flags by trimmed name, so both -flag and --flag are accepted.
+		switch strings.TrimLeft(arg, "-") {
+		case "file", "f":
 			i++
 			if i >= len(flagArgs) {
 				return errors.New("-file requires a value")
 			}
 			blFile = flagArgs[i]
-		case arg == "-profile" || arg == "--profile" || arg == "-p":
+		case "profile", "p":
 			i++
 			if i >= len(flagArgs) {
 				return errors.New("-profile requires a value")
 			}
 			profile = flagArgs[i]
-		case arg == "-reload" || arg == "--reload" || arg == "-r":
+		case "reload", "r":
 			reload = true
-		case arg == "-y" || arg == "--yes":
+		case "y", "yes":
 			assumeYes = true
 		default:
 			return fmt.Errorf("unknown bl flag: %s", arg)
@@ -2030,7 +2060,7 @@ func splitFlagsAndArgsBl(args []string) ([]string, []string) {
 		if strings.HasPrefix(args[i], "-") && args[i] != "-" {
 			flagArgs = append(flagArgs, args[i])
 			name := strings.TrimLeft(args[i], "-")
-			if name == "file" || name == "profile" {
+			if name == "file" || name == "f" || name == "profile" || name == "p" {
 				if i+1 < len(args) {
 					flagArgs = append(flagArgs, args[i+1])
 					i++
@@ -2099,7 +2129,7 @@ func cmdSubscription(args []string, stdout, stderr io.Writer) error {
 		// Parse -y/--yes flag
 		var cleanArgs []string
 		for i := 0; i < len(args); i++ {
-			if args[i] == "-y" || args[i] == "--yes" {
+			if n := strings.TrimLeft(args[i], "-"); strings.HasPrefix(args[i], "-") && (n == "y" || n == "yes") {
 				yes = true
 			} else {
 				cleanArgs = append(cleanArgs, args[i])
@@ -2185,7 +2215,7 @@ func cmdSubscription(args []string, stdout, stderr io.Writer) error {
 		args := args[1:]
 		var cleanArgs []string
 		for i := 0; i < len(args); i++ {
-			if args[i] == "-y" || args[i] == "--yes" {
+			if n := strings.TrimLeft(args[i], "-"); strings.HasPrefix(args[i], "-") && (n == "y" || n == "yes") {
 				yes = true
 			} else {
 				cleanArgs = append(cleanArgs, args[i])
@@ -2233,7 +2263,7 @@ func cmdSubscription(args []string, stdout, stderr io.Writer) error {
 		args := args[1:]
 		var cleanArgs []string
 		for i := 0; i < len(args); i++ {
-			if args[i] == "-y" || args[i] == "--yes" {
+			if n := strings.TrimLeft(args[i], "-"); strings.HasPrefix(args[i], "-") && (n == "y" || n == "yes") {
 				yes = true
 			} else {
 				cleanArgs = append(cleanArgs, args[i])

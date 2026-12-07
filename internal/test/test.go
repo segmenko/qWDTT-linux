@@ -62,84 +62,92 @@ func Test(args []string, stdout io.Writer) error {
 	i := 0
 	for i < len(args) {
 		arg := args[i]
-		switch {
-		case arg == "-timeout":
+		// Match flags by trimmed name, so both -flag and --flag are accepted.
+		name := strings.TrimLeft(arg, "-")
+		if !strings.HasPrefix(arg, "-") || name == "" {
+			if strings.HasPrefix(arg, "wdtt://") || strings.HasPrefix(arg, "qwdtt://") {
+				link, err := utils.ParseLink(arg)
+				if err != nil {
+					fmt.Fprintf(stdout, "[ERROR] Неверная ссылка '%s': %v\n", arg, err)
+					return fmt.Errorf("invalid link %q: %w", arg, err)
+				}
+				links = append(links, *link)
+				linkLabels = append(linkLabels, arg)
+			} else {
+				targetProfiles = append(targetProfiles, arg)
+			}
+			i++
+			continue
+		}
+		switch name {
+		case "timeout":
 			i++
 			if i >= len(args) {
 				return fmt.Errorf("-timeout requires a value")
 			}
 			fmt.Sscanf(args[i], "%d", &timeoutSec)
-		case arg == "-delay":
+		case "delay":
 			i++
 			if i >= len(args) {
 				return fmt.Errorf("-delay requires a value")
 			}
 			fmt.Sscanf(args[i], "%d", &delaySec)
-		case arg == "-ro":
+		case "ro":
 			ro = true
-		case arg == "-enabled" || arg == "-en":
+		case "enabled", "en":
 			testEnabled = true
-		case arg == "-disabled" || arg == "-dis":
+		case "disabled", "dis":
 			testDisabled = true
-		case arg == "-mode":
+		case "mode":
 			i++
 			if i >= len(args) {
 				return fmt.Errorf("-mode requires a value")
 			}
 			mode = args[i]
-		case arg == "-socks-port":
+		case "socks-port":
 			i++
 			if i >= len(args) {
 				return fmt.Errorf("-socks-port requires a value")
 			}
 			fmt.Sscanf(args[i], "%d", &socksPort)
-		case arg == "-socks-user":
+		case "socks-user":
 			i++
 			if i >= len(args) {
 				return fmt.Errorf("-socks-user requires a value")
 			}
 			socksUser = args[i]
-		case arg == "-socks-password":
+		case "socks-password":
 			i++
 			if i >= len(args) {
 				return fmt.Errorf("-socks-password requires a value")
 			}
 			socksPass = args[i]
-		case arg == "-pub" || arg == "--public":
+		case "pub", "public":
 			pubFlag = true
-		case arg == "-listen":
+		case "listen":
 			i++
 			if i >= len(args) {
 				return fmt.Errorf("-listen requires a value")
 			}
 			socksListenAddr = args[i]
-		case arg == "-transport":
+		case "transport":
 			i++
 			if i >= len(args) {
 				return fmt.Errorf("-transport requires a value")
 			}
 			transport = args[i]
-		case arg == "-group":
+		case "group":
 			i++
 			if i >= len(args) {
 				return fmt.Errorf("-group requires a value")
 			}
 			group = args[i]
-		case arg == "-sub":
+		case "sub":
 			sub = true
 		default:
-			if !strings.HasPrefix(arg, "-") {
-				if strings.HasPrefix(arg, "wdtt://") || strings.HasPrefix(arg, "qwdtt://") {
-					link, err := utils.ParseLink(arg)
-					if err != nil {
-						fmt.Fprintf(stdout, "[ERROR] Неверная ссылка '%s': %v\n", arg, err)
-						return fmt.Errorf("invalid link %q: %w", arg, err)
-					}
-					links = append(links, *link)
-					linkLabels = append(linkLabels, arg)
-				} else {
-					targetProfiles = append(targetProfiles, arg)
-				}
+			// Skip unknown flags with values
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				i++
 			}
 		}
 		i++
@@ -329,10 +337,7 @@ func testProfile(name string, timeout time.Duration, mode string, socksPort int,
 		SocksUser:        socksUser,
 		SocksPass:        socksPass,
 		RawMode:          mode == "raw",
-		RawPort:          "56003",
 		Transport:        transport,
-		VkAuthMode:       prof.VkAuthMode,
-		TeamsCacheFile:   prof.TeamsCacheFile,
 	}
 	if cfg.Workers <= 0 {
 		cfg.Workers = utils.DefaultWorkers
@@ -552,10 +557,7 @@ func testProfileFromLink(link utils.WdttLink, timeout time.Duration, mode string
 		SocksUser:        socksUser,
 		SocksPass:        socksPass,
 		RawMode:          mode == "raw",
-		RawPort:          "56003",
 		Transport:        transport,
-		VkAuthMode:       "teams",
-		TeamsCacheFile:   "",
 	}
 	if mode == "socks" {
 		cfg.Listen = "127.0.0.1:0"

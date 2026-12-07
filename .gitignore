@@ -1,15 +1,7 @@
-# ===== Native Libraries (compiled) =====
-*.so
-*.dll
-*.dylib
-jniLibs/
-app/src/main/jniLibs/
-
 # ===== Build artifacts =====
 /qwdtt
 /bin/
 /dist/
-/coverage.out
 *.test
 
 # ===== Keystore / Secrets =====
@@ -29,21 +21,12 @@ app/src/main/jniLibs/
 *.swo
 *~
 
-# ===== OS =====
-.DS_Store
-Thumbs.db
-Desktop.ini
-
-# ===== Config =====
-/config.yaml
-/config.local.yaml
-
 # ===== Misc =====
 *.log
 *.tmp
 *.bak
+todo
 msg.txt
-*.bat
 qwdtt_bl.json
-
 STATE.md
+result

@@ -8,12 +8,12 @@ import (
 
 	"github.com/qwdtt/qwdtt/internal/config"
 	"github.com/qwdtt/qwdtt/internal/daemon"
+	"github.com/qwdtt/qwdtt/internal/goclient"
 	"github.com/qwdtt/qwdtt/internal/profile"
 	"github.com/qwdtt/qwdtt/internal/subscription"
-	"github.com/qwdtt/qwdtt/registry"
 )
 
-const version = "1.1.9"
+const version = "1.5.0"
 
 var usage = `qWDTT-linux v%s - VPN client via VK TURN servers
 
@@ -21,13 +21,20 @@ Usage:  qwdtt [OPTIONS] COMMAND
 ` + usageTail
 
 func main() {
-	if err := run(os.Args[1:], os.Stdout, os.Stderr, &registry.Default); err != nil {
+	// Self-reexec: act as the embedded go_client child process.
+	if len(os.Args) > 1 && os.Args[1] == goclient.ChildArg {
+		os.Args = append([]string{"qwdtt-go-client"}, os.Args[2:]...)
+		goclient.Main()
+		os.Exit(0)
+	}
+
+	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func run(args []string, stdout, stderr io.Writer, modules *registry.Modules) error {
+func run(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
 		_, err := fmt.Fprintf(stderr, usage, version)
 		return err

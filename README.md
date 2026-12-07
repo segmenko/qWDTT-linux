@@ -1,9 +1,5 @@
 # qWDTT-linux
 
-## ⚠️ Статус проекта
-Статус на 2026-12-06: не удалось сделать стабильное обновление кредитов и получение конфигураций интерфейсов TUN/TAP. Оказалось недостаточно ресурсов для адаптации под такой динамичный протокол. Навряд ли я серьёзно вернусь к этому проекту. Однако репозиторий открыт для пул-реквестов. 
-Спасибо всем, кому пригодился qWDTT-linux!
-
 [![GitHub release](https://img.shields.io/github/v/release/segmenko/qWDTT-linux?display_name=tag)](https://github.com/segmenko/qWDTT-linux/releases)
 [![GitHub stars](https://img.shields.io/github/stars/segmenko/qWDTT-linux?style=flat)](https://github.com/segmenko/qWDTT-linux/stargazers)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
@@ -85,6 +81,8 @@ qwdtt list
 
 # Подключиться к нужному профилю
 qwdtt connect <profile>
+
+qwdtt ls -A # active
 ```
 
 Замените URL на адрес вашей подписки. Чтобы обновить профили из источника:
@@ -104,6 +102,8 @@ qwdtt connect myserver
 ```
 
 Замените `IP`, `PASS` и `HASH1,HASH2` реальными значениями из вашей конфигурации. Не публикуйте ссылки и конфигурации, содержащие секреты.
+
+Режим **teams** не требует хешей
 
 Для SOCKS5 вместо системного TUN:
 
@@ -240,9 +240,9 @@ uname -m
 ```bash
 # Скачать и распаковать tarball нужной платформы
 # x86_64:
-curl -L https://github.com/segmenko/qWDTT-linux/releases/download/v1.1.9/qwdtt-linux-amd64.tar.gz | tar xz
+curl -L https://github.com/segmenko/qWDTT-linux/releases/download/v1.5.0/qwdtt-linux-amd64.tar.gz | tar xz
 # arm64:
-# curl -L https://github.com/segmenko/qWDTT-linux/releases/download/v1.1.9/qwdtt-linux-arm64.tar.gz | tar xz
+# curl -L https://github.com/segmenko/qWDTT-linux/releases/download/v1.5.0/qwdtt-linux-arm64.tar.gz | tar xz
 
 # Перейти в каталог
 cd qwdtt-linux-amd64
@@ -265,9 +265,9 @@ sudo setcap cap_net_admin+eip qwdtt
 
 ```bash
 # x86_64:
-curl -L -o qwdtt https://github.com/segmenko/qWDTT-linux/releases/download/v1.1.9/qwdtt-amd64
+curl -L -o qwdtt https://github.com/segmenko/qWDTT-linux/releases/download/v1.5.0/qwdtt-amd64
 # arm64:
-# curl -L -o qwdtt https://github.com/segmenko/qWDTT-linux/releases/download/v1.1.9/qwdtt-arm64
+# curl -L -o qwdtt https://github.com/segmenko/qWDTT-linux/releases/download/v1.5.0/qwdtt-arm64
 
 chmod +x qwdtt
 sudo mv qwdtt /usr/local/bin/
@@ -289,6 +289,8 @@ cp completions/qwdtt.fish ~/.config/fish/completions/
 
 Минимальная версия Go — **1.26**.
 
+Ядро VPN (go_client) встроено в бинарник (self-reexec): собирается **один** артефакт, отдельный `qwdtt-go-client` не нужен.
+
 ```bash
 ### Установить Go (ещё не установлен)
 # Для x86_64:
@@ -300,15 +302,15 @@ wget https://go.dev/dl/go1.26.0.linux-arm64.tar.gz
 sudo tar -C /usr/local -xzf go1.26.0.linux-*.tar.gz
 export PATH=$PATH:/usr/local/go/bin
 
-### Собрать из исходников
+### Собрать из исходников (одна команда)
 git clone https://github.com/segmenko/qWDTT-linux
 cd qWDTT-linux
 
 # Для x86_64:
-go build -trimpath -ldflags="-s -w" -o qwdtt ./cmd/qwdtt
+go build -mod=vendor -trimpath -ldflags="-s -w" -o qwdtt ./cmd/qwdtt
 
 # Для arm64 (ARM64):
-GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o qwdtt ./cmd/qwdtt
+GOARCH=arm64 go build -mod=vendor -trimpath -ldflags="-s -w" -o qwdtt ./cmd/qwdtt
 
 ## Опционально: переместить в /usr/local/bin для доступа без полного пути
 # sudo mv qwdtt /usr/local/bin/
@@ -317,16 +319,10 @@ GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o qwdtt ./cmd/qwdtt
 sudo setcap cap_net_admin+eip qwdtt
 ```
 
-**Кросс-сборка для arm64 на x86_64 машине** (зависимости используют cgo):
+**Кросс-сборка для arm64 на x86_64 машине** (без cgo):
 
 ```bash
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o qwdtt ./cmd/qwdtt
-```
-
-**Кросс-сборка для arm64 на x86_64 машине** (зависимости используют cgo):
-
-```bash
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o qwdtt ./cmd/qwdtt
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=vendor -trimpath -ldflags="-s -w" -o qwdtt ./cmd/qwdtt
 ```
 
 ## Использование
@@ -367,7 +363,8 @@ qwdtt debug
 # Тестирование работоспособности
 qwdtt test myserver
 
-# Просмотр лога профиля (последние 20 строк)
+# Просмотр лога профиля (по умолчанию последние 40 строк)
+qwdtt log estoniya
 qwdtt log estoniya -n 20
 
 # Просмотр лога в реальном времени
@@ -388,7 +385,6 @@ qwdtt switch
 
 # Отключиться
 qwdtt disconnect (выбор, если несколько)
-qwdtt discon --all  # отключить все запущенные профили
 
 # Управление
 qwdtt ls                    # список
@@ -400,14 +396,11 @@ qwdtt edit myserver -groups work,personal
 qwdtt edit myserver -groups ""
 qwdtt disable myserver mysrv2         # отключить несколько профилей
 qwdtt enable myserver mysrv2          # включить несколько профилей
-qwdtt enable -ro                      # включить все read-only профили
-qwdtt disable -sub                     # отключить все профили подписок
 qwdtt rm myserver mysrv2              # удалить несколько профилей
 qwdtt show myserver mysrv2            # показать несколько профилей
 qwdtt move myserver myserver-new      # переименовать профиль
 qwdtt share myserver        # QR-код и share-ссылка (wdtt:// формат)
 qwdtt share myserver -qwdtt  # QR-код и qwdtt://config? ссылка (alias: -q)
-qwdtt share -group work      # QR-код и share-ссылка для всех профилей группы "work"
 qwdtt share myserver | tail -n1 | wl-copy  # скопировать share-ссылку в буфер обмена
 ```
 </details>
@@ -416,21 +409,21 @@ qwdtt share myserver | tail -n1 | wl-copy  # скопировать share-ссы
 
 ```
 qwdtt connect <profile> [флаги]      - Подключиться к VPN (alias: con; без профиля — интерактивный выбор)
-qwdtt disconnect [profile] [--all] [-y]   - Отключиться от VPN (alias: discon; без профиля — отключить активный; --all — отключить все профили; -y — пропустить подтверждение)
+qwdtt disconnect [profile] [-y]      - Отключиться от VPN (alias: discon; без профиля — отключить активный; -y — пропустить подтверждение)
 qwdtt switch                         - Переключить на следующий профиль в auto-switch режиме (alias: sw)
 qwdtt log [profile] [-n N] [-f]      - Показать лог демона (alias: lg; без профиля — autoswitch или активный)
-qwdtt share <name> [-qwdtt|-q] [-group GROUP] - Показать share-ссылку и QR-код (-qwdtt/-q: qwdtt://config? формат)
-qwdtt debug [--proto ...] [--target host:port] [--timeout N] - Показать debug-информацию о соединении (alias: deb)
+qwdtt share <name> [-qwdtt|-q]       - Показать share-ссылку и QR-код (-qwdtt/-q: qwdtt://config? формат)
+qwdtt debug                          - Показать debug-информацию о состоянии подключения (alias: deb)
 qwdtt test [profile1 or link...] [флаги]    - Тестировать подключение (VKAuth, Workers, Connect, InternetCheck; без аргументов — все профили)
-                                       Аргументы: имена профилей, маски, wdtt:// и qwdtt:// ссылки
+                                        Аргументы: имена профилей, маски, wdtt:// и qwdtt:// ссылки
 qwdtt add <name> <wdtt://... или "qwdtt://config?name=..."> - Добавить профиль
 qwdtt edit <name1> [name2] ... [флаги]  - Редактировать профили (флаги применяются ко всем)
 qwdtt move <old_name> <new_name>      - Переименовать профиль (alias: mv)
 qwdtt remove <name1> [name2] ...     - Удалить профили (alias: rm, запрашивает подтверждение, -y/-yes — без него)
 qwdtt list [<group1> ...] [флаги]    - Список профилей, отфильтрованный по группам (alias: ls)
-qwdtt show <name1> [name2] ...       - Показать профили (alias: sh, -sub: профили подписок)
-qwdtt enable <name1> [name2] ...     - Включить профили (alias: en, -ro чтобы только read-only)
-qwdtt disable <name1> [name2] ...    - Отключить профили (alias: dis, -ro чтобы только read-only)
+qwdtt show <name1> [name2] ...       - Показать профили (alias: sh)
+qwdtt enable <name1> [name2] ...     - Включить профили (alias: en)
+qwdtt disable <name1> [name2] ...    - Отключить профили (alias: dis)
 
 # Управление группами: edit, remove, show, enable, disable, test поддерживают -group
 qwdtt enable -group work             - Включить все профили группы "work"
@@ -539,6 +532,14 @@ mv     - move
   - **Cross-mode синхронизация kernel-роутов:** если `tun`/`raw`‑профиль подключается *после* уже запущенных `socks`‑профилей с bypass‑списками, их домены автоматически добавляются в kernel host‑роуты (через `127.0.0.1` control-socket, read-only `GET_BL`), чтобы соединения из socks‑daemon не «протекали» в `wg-qwdtt`/`raw-qwdtt`. Требований root у socks‑профиля при этом нет — запрос инициирует kernel‑профиль (где уже есть `cap_net_admin`).
   - **Известное ограничение (не исправлено):** hot‑reload bypass‑списка уже запущенного `socks`‑профиля (`bl load -r` / `-bl ... -r`) **не** пересинхронизирует kernel‑роуты уже поднятого `tun`/`raw`‑профиля — изменения вступят в силу после **переподключения** kernel‑профиля. До переподключения поведение может отличаться от ожидаемого (direct‑трафик socks не будет обходить kernel‑туннель).
 
+- `-notls` - пропустить DTLS (RTP-obfs AEAD напрямую поверх TURN). Осмыслен только для `-mode raw`; в tun/socks режиме игнорируется (WireGuard-конфиг выдаётся сервером по DTLS).
+- `-obfs MODE` - режим обфускации (default: audio). Опции: `audio`, `video`, `unified`.
+- `-go-client-binary PATH` - путь к внешнему бинарнику go_client. Если не указан, бинарник перезапускает самого себя в режиме go_child (self-reexec, встроенный go_client).
+- `-vk-auth MODE` - режим VK авторизации (default: teams). Опции: `anonymous`, `account`, `teams`.
+- `-vk-anon-path MODE` - анонимный путь VK TURN. Опции: `vkcalls`, `legacy`.
+- `-vk-creds-file PATH` - файл с TURN кредами от аккаунта VK (для `-vk-auth account`).
+- `-teams-cache PATH` - файл кэша кредов VK Teams (для `-vk-auth teams`).
+
 ## Редактор bypass-списка (`qwdtt bl`)
 
 <details>
@@ -618,15 +619,17 @@ qwdtt bl unload -p socks-profile                      # для socks профи�
 - `-dis` / `-disabled` - тестировать только отключённые профили
 - `-group GROUP` - тестировать все профили группы
 - `-sub` - тестировать все профили, управляемые подписками
-- `-mode MODE` - режим подключения: `tun` или `socks` (default: tun; режим `raw` в справке `test` не указан)
+- `-mode MODE` - режим подключения: `tun`, `socks` или `raw` (default: tun)
 - `-socks-port N` - порт SOCKS5 (default: 9050, с `-mode socks`)
+- `-socks-user USER` - логин SOCKS5 (только с `-mode socks`)
+- `-socks-password PASS` - пароль SOCKS5 (только с `-mode socks`)
+- `-pub` / `--public` - слушать на 0.0.0.0 вместо 127.0.0.1 (только с `-mode socks`)
+- `-listen ADDR` - привязать SOCKS5 к конкретному адресу (только с `-mode socks`)
 - `-timeout N` - таймаут тестирования подключения в секундах (default: 10)
 - `-delay N` - пауза между профилями в секундах (default: 5)
 - `-transport TRANSPORT` - транспорт до TURN-relay: `udp` или `tcp` (default: udp)
-- `-timeout N` - таймаут подключения в секундах (default: 10)
-- `-delay N` - пауза между профилями в секундах (default: 5)
 
-  Примеры: `qwdtt test --delay 2`, `qwdtt test myserver mysrv2 --delay 10`
+  Примеры: `qwdtt test --delay 2`, `qwdtt test myserver mysrv2 --delay 10`, `qwdtt test myserver -mode socks -socks-port 9051`
 
 ## Auto-switch и режимы подключения
 

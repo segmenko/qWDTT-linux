@@ -5,6 +5,9 @@ github.com/MakeNowJust/heredoc/v2
 ## explicit; go 1.22
 github.com/andybalholm/brotli
 github.com/andybalholm/brotli/matchfinder
+# github.com/armon/go-socks5 v0.0.0-20160902184237-e75332964ef5
+## explicit
+github.com/armon/go-socks5
 # github.com/bdandy/go-errors v1.2.2
 ## explicit; go 1.13
 github.com/bdandy/go-errors
@@ -41,7 +44,7 @@ github.com/bogdanfinn/quic-go-utls/qlog
 github.com/bogdanfinn/quic-go-utls/qlogwriter
 github.com/bogdanfinn/quic-go-utls/qlogwriter/jsontext
 github.com/bogdanfinn/quic-go-utls/quicvarint
-# github.com/bogdanfinn/tls-client v1.14.0
+# github.com/bogdanfinn/tls-client v1.15.1
 ## explicit; go 1.24.1
 github.com/bogdanfinn/tls-client
 github.com/bogdanfinn/tls-client/bandwidth
@@ -107,10 +110,6 @@ github.com/klauspost/compress/internal/le
 github.com/klauspost/compress/internal/snapref
 github.com/klauspost/compress/zstd
 github.com/klauspost/compress/zstd/internal/xxhash
-# github.com/magefile/mage v1.17.2
-## explicit; go 1.18
-github.com/magefile/mage/mg
-github.com/magefile/mage/sh
 # github.com/mdlayher/genetlink v1.3.2
 ## explicit; go 1.18
 github.com/mdlayher/genetlink
@@ -217,7 +216,11 @@ golang.org/x/crypto/sha3
 # golang.org/x/net v0.54.0
 ## explicit; go 1.25.0
 golang.org/x/net/bpf
+golang.org/x/net/context
 golang.org/x/net/dns/dnsmessage
+golang.org/x/net/html
+golang.org/x/net/html/atom
+golang.org/x/net/html/charset
 golang.org/x/net/http/httpguts
 golang.org/x/net/http/httpproxy
 golang.org/x/net/http2
@@ -243,9 +246,21 @@ golang.org/x/sys/windows
 # golang.org/x/text v0.37.0
 ## explicit; go 1.25.0
 golang.org/x/text/encoding
+golang.org/x/text/encoding/charmap
+golang.org/x/text/encoding/htmlindex
 golang.org/x/text/encoding/internal
 golang.org/x/text/encoding/internal/identifier
+golang.org/x/text/encoding/japanese
 golang.org/x/text/encoding/korean
+golang.org/x/text/encoding/simplifiedchinese
+golang.org/x/text/encoding/traditionalchinese
+golang.org/x/text/encoding/unicode
+golang.org/x/text/internal/language
+golang.org/x/text/internal/language/compact
+golang.org/x/text/internal/tag
+golang.org/x/text/internal/utf8internal
+golang.org/x/text/language
+golang.org/x/text/runes
 golang.org/x/text/secure/bidirule
 golang.org/x/text/transform
 golang.org/x/text/unicode/bidi
@@ -256,8 +271,8 @@ golang.org/x/time/rate
 # golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2
 ## explicit; go 1.17
 golang.zx2c4.com/wintun
-# golang.zx2c4.com/wireguard v0.0.0-20231211153847-12269c276173
-## explicit; go 1.20
+# golang.zx2c4.com/wireguard v0.0.0-20260522210424-ecfc5a8d5446
+## explicit; go 1.23.1
 golang.zx2c4.com/wireguard/conn
 golang.zx2c4.com/wireguard/conn/winrio
 golang.zx2c4.com/wireguard/device
@@ -283,8 +298,8 @@ golang.zx2c4.com/wireguard/wgctrl/internal/wguser
 golang.zx2c4.com/wireguard/wgctrl/internal/wgwindows
 golang.zx2c4.com/wireguard/wgctrl/internal/wgwindows/internal/ioctl
 golang.zx2c4.com/wireguard/wgctrl/wgtypes
-# gvisor.dev/gvisor v0.0.0-20230927004350-cbd86285d259
-## explicit; go 1.20
+# gvisor.dev/gvisor v0.0.0-20250503011706-39ed1f5ac29c
+## explicit; go 1.23.1
 gvisor.dev/gvisor/pkg/atomicbitops
 gvisor.dev/gvisor/pkg/bits
 gvisor.dev/gvisor/pkg/buffer

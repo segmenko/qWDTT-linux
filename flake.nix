@@ -1,61 +1,71 @@
 {
-  description = "qWDTT CLI - VPN client через TURN-серверы VK";
+  description = "qWDTT CLI - VPN client через TURN-серверы VK (единый бинарник, self-reexec)";
 
-  inputs = { };
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  };
 
-  outputs = { self }:
+  outputs = { self, nixpkgs }:
     let
+      # Проект Linux-only: netlink, nftables, TUN.
       systems = [
         "x86_64-linux"
         "aarch64-linux"
-        "x86_64-darwin"
-        "aarch64-darwin"
       ];
 
-      eachSystem = f: builtins.listToAttrs (
-        builtins.map (system: {
-          name = system;
-          value = f {
-            pkgs = import <nixpkgs> { inherit system; };
-            inherit system;
-          };
-        }) systems
-      );
+      forAllSystems = nixpkgs.lib.genAttrs systems;
+
+      qwdttOverlay = final: prev: {
+        qwdtt = final.callPackage
+          ({ buildGoModule, lib }:
+            buildGoModule {
+              pname = "qwdtt";
+              version = "1.5.0";
+
+              # Ядро VPN (go_client) входит в этот же бинарник
+              # (internal/goclient, self-reexec) — отдельного артефакта нет.
+              src = ./.;
+
+              # Зависимости закоммичены в vendor/, сборка идёт по ним.
+              vendorHash = null;
+
+              subPackages = [ "cmd/qwdtt" ];
+              ldflags = [ "-s" "-w" ];
+
+              meta = with lib; {
+                description = "CLI VPN-клиент через TURN-серверы (WireGuard TUN, Raw TUN, SOCKS5)";
+                license = licenses.gpl3;
+                platforms = platforms.linux;
+                maintainers = [ ];
+              };
+            })
+          { };
+      };
 
     in
     {
-      overlays.default = final: prev: {
-        qwdtt = final.callPackage ({ buildGoModule, lib }:
-          buildGoModule {
-            pname = "qwdtt";
-            version = "1.1.9";
+      overlays.default = qwdttOverlay;
 
-            src = ./.;
-            vendorHash = null;
+      packages = forAllSystems (system:
+        let
+          pkgs = import nixpkgs { inherit system; };
+        in
+        rec {
+          qwdtt = (qwdttOverlay pkgs pkgs).qwdtt;
+          default = qwdtt;
+        });
 
-            subPackages = [ "cmd/qwdtt" ];
-            ldflags = [ "-s" "-w" ];
-
-            meta = with lib; {
-              description = "VPN client через TURN-серверы VK";
-              license = licenses.gpl3;
-              maintainers = [ ];
-            };
-          }
-        ) { };
-      };
-
-      packages = eachSystem ({ pkgs, ... }: {
-        default = pkgs.qwdtt;
-      });
-
-      devShells = eachSystem ({ pkgs, ... }: {
-        default = pkgs.mkShell {
-          buildInputs = with pkgs; [
-            go
-          ];
-        };
-      });
+      devShells = forAllSystems (system:
+        let
+          pkgs = import nixpkgs { inherit system; };
+        in
+        {
+          default = pkgs.mkShell {
+            buildInputs = with pkgs; [
+              go
+            ];
+          };
+        });
 
       nixosModules = {
         qwdtt = ./modules/nixos;

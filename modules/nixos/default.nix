@@ -13,8 +13,10 @@ let
 
   qwdtt-package = pkgs.buildGoModule {
     pname = "qwdtt";
-    version = "1.1.9";
+    version = "1.5.0";
 
+    # Единый бинарник: ядро VPN (go_client) встроено (internal/goclient,
+    # self-reexec), отдельный артефакт не собирается.
     src = ./../..;
     vendorHash = null;
 
@@ -30,8 +32,9 @@ let
     '';
 
     meta = {
-      description = "VPN client через TURN-серверы VK";
-      license = licenses.mit;
+      description = "CLI VPN-клиент через TURN-серверы VK (WireGuard TUN, Raw TUN, SOCKS5)";
+      license = licenses.gpl3;
+      platforms = platforms.linux;
       maintainers = [ ];
     };
   };

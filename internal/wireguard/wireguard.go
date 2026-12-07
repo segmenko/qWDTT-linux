@@ -24,7 +24,7 @@ import (
 	"github.com/vishvananda/netlink"
 
 	"github.com/qwdtt/qwdtt/internal/config"
-	coretun "github.com/qwdtt/qwdtt/internal/core/tun"
+	coreraw "github.com/qwdtt/qwdtt/internal/core/raw"
 	corewireproxy "github.com/qwdtt/qwdtt/internal/core/wireproxy"
 	"github.com/qwdtt/qwdtt/internal/daemon"
 )
@@ -324,7 +324,7 @@ func TeardownWG() error {
 }
 
 func RawIfaceActive() bool {
-	_, err := netlink.LinkByName(coretun.RawIfaceName)
+	_, err := netlink.LinkByName(coreraw.RawIfaceName)
 	return err == nil
 }
 
@@ -545,9 +545,9 @@ func MergeBypassDomains(own []string, others ...[]string) []string {
 
 // TestRawConnectivity pings external hosts through raw TUN interface.
 func TestRawConnectivity() error {
-	link, err := netlink.LinkByName(coretun.RawIfaceName)
+	link, err := netlink.LinkByName(coreraw.RawIfaceName)
 	if err != nil || link == nil {
-		return fmt.Errorf("interface %s not found", coretun.RawIfaceName)
+		return fmt.Errorf("interface %s not found", coreraw.RawIfaceName)
 	}
 
 	testHosts := []string{
@@ -557,13 +557,13 @@ func TestRawConnectivity() error {
 	}
 
 	for _, host := range testHosts {
-		cmd := exec.Command("ping", "-c", "1", "-W", "3", "-I", coretun.RawIfaceName, host)
+		cmd := exec.Command("ping", "-c", "1", "-W", "3", "-I", coreraw.RawIfaceName, host)
 		if err := cmd.Run(); err == nil {
 			return nil
 		}
 	}
 
-	return fmt.Errorf("no connectivity through %s", coretun.RawIfaceName)
+	return fmt.Errorf("no connectivity through %s", coreraw.RawIfaceName)
 }
 
 // TestWGConnectivity pings external hosts through WireGuard interface.
@@ -634,8 +634,57 @@ func getRunningProfileDetails() map[string]*ProfileDetail {
 			SocksPort: 0,
 			PID:       pid,
 		}
+		// Ask the daemon for its real mode and SOCKS5 port (socks/raw).
+		if d := queryDaemonStatus(daemon.SocketPath(profile), 2*time.Second); d != nil {
+			running[profile] = &ProfileDetail{
+				Mode:      d.Mode,
+				SocksPort: d.SocksPort,
+				PID:       pid,
+			}
+		}
 	}
 	return running
+}
+
+// queryDaemonStatus asks a running daemon's control socket for its
+// connection mode and SOCKS5 port via the STATUS command.
+func queryDaemonStatus(socketPath string, timeout time.Duration) *ProfileDetail {
+	conn, err := net.DialTimeout("unix", socketPath, timeout)
+	if err != nil {
+		return nil
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+		return nil
+	}
+	if _, err := fmt.Fprintln(conn, "STATUS"); err != nil {
+		return nil
+	}
+	sc := bufio.NewScanner(conn)
+	d := &ProfileDetail{Mode: "tun"}
+	sawMode := false
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		switch {
+		case line == "END_STATUS":
+			if sawMode {
+				return d
+			}
+			return nil
+		case strings.HasPrefix(line, "MODE "):
+			m := strings.TrimSpace(strings.TrimPrefix(line, "MODE "))
+			if m == "socks" || m == "raw" || m == "tun" {
+				d.Mode = m
+				sawMode = true
+			}
+		case strings.HasPrefix(line, "SOCKS_PORT "):
+			var p int
+			if _, err := fmt.Sscanf(line, "SOCKS_PORT %d", &p); err == nil {
+				d.SocksPort = p
+			}
+		}
+	}
+	return nil
 }
 
 func readPidFile(path string) string {
