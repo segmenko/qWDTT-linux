@@ -57,10 +57,12 @@ type Adapter struct {
 	localConn   net.PacketConn
 	localPort   string
 	rawTunFD    *os.File
-	wgConfigured bool
+	wgConfigured  bool
 	rawConfigured bool
-	rawConfData string
-	rawConfMu   sync.Mutex
+	rawConfData   string
+	rawConfMu     sync.Mutex
+	// bypass-маршруты /32 и /128, добавленные ApplyTurnIPsBypass — удаляются при teardown
+	bypassRoutes []net.IPNet
 }
 
 // NewAdapter creates a new go_client adapter.
@@ -102,6 +104,10 @@ func (a *Adapter) Start() error {
 	}
 
 	cmd := exec.CommandContext(a.ctx, cmdPath, cmdArgs...)
+	// Pdeathsig: если демон (родитель go_client) умрёт по любой причине —
+	// SIGKILL, крэш, OOM — go_client-подпроцесс будет убит ядром и не
+	// останется сиротой с живыми воркерами/UDP-сокетами/TUN fd.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	if len(a.env) > 0 {
 		cmd.Env = a.env
 	}
@@ -142,6 +148,15 @@ func (a *Adapter) Start() error {
 }
 
 // Stop signals go_client to stop and cleans up Linux network.
+// Sequence:
+//  1. Send STOP via stdin and SIGINT to the process simultaneously.
+//  2. Wait up to 3 seconds for the process to exit gracefully.
+//  3. If still alive, send SIGKILL and wait up to 2 more seconds.
+//  4. Cancel the adapter context, tear down Linux network.
+//
+// forwardStdout/forwardStderr goroutines drain to EOF asynchronously after the
+// process dies — we do not block Stop() on them, only on waitProcess (wg entry
+// that calls cmd.Wait and signals the OS that the PID is released).
 func (a *Adapter) Stop() error {
 	if !a.started.Load() {
 		return nil
@@ -151,23 +166,40 @@ func (a *Adapter) Stop() error {
 	}
 	close(a.stopCh)
 
-	// Send STOP command
+	// 1. Best-effort graceful signal: stdin STOP + SIGINT.
 	a.sendCommand(CmdStop)
+	if a.cmd != nil && a.cmd.Process != nil {
+		_ = a.cmd.Process.Signal(syscall.SIGINT)
+	}
 
-	// Wait for process to exit
-	done := make(chan struct{})
+	// waitProcess is added to a.wg; forwardStdout/forwardStderr are also in a.wg
+	// but they block on pipe reads until the process exits. We watch the process
+	// exit directly via cmd.ProcessState rather than waiting on the full wg.
+	processDone := make(chan struct{})
 	go func() {
+		// waitProcess calls cmd.Wait(), which reaps the process and closes pipes.
+		// Once it returns, forwardStdout/forwardStderr will also unblock (EOF).
 		a.wg.Wait()
-		close(done)
+		close(processDone)
 	}()
 
+	const graceful = 3 * time.Second
+	const force = 2 * time.Second
+
 	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
+	case <-processDone:
+		// Exited cleanly within the graceful window.
+	case <-time.After(graceful):
+		// 2. Graceful window expired — force-kill.
 		if a.cmd != nil && a.cmd.Process != nil {
+			log.Printf("[ADAPTER] go_client did not exit within %v, sending SIGKILL", graceful)
 			_ = a.cmd.Process.Kill()
 		}
-		<-done
+		select {
+		case <-processDone:
+		case <-time.After(force):
+			log.Printf("[ADAPTER] go_client did not die after SIGKILL in %v, continuing teardown", force)
+		}
 	}
 
 	a.cancel()
@@ -562,7 +594,20 @@ func (a *Adapter) ApplyWireGuardConfig(conf string, turnIPs []string, bypassDoma
 		return fmt.Errorf("bring up interface: %w", err)
 	}
 
-	// Assign addresses
+	// rp_filter=2 (loose): ядро принимает входящие пакеты на wg-qwdtt,
+	// даже если обратный маршрут до src идёт через другой интерфейс.
+	// Без этого ответные ICMP (и любые другие пакеты) дропаются,
+	// потому что маршрут до адреса TURN-сервера ведёт через физический
+	// интерфейс, а не через wg-qwdtt.
+	for _, kv := range []struct{ key, val string }{
+		{"net/ipv4/conf/" + a.wgIface + "/rp_filter", "2"},
+		{"net/ipv4/conf/" + a.wgIface + "/accept_local", "1"},
+	} {
+		path := "/proc/sys/" + kv.key
+		if err := os.WriteFile(path, []byte(kv.val), 0); err != nil {
+			log.Printf("[ADAPTER] sysctl %s=%s: %v (продолжаем)", kv.key, kv.val, err)
+		}
+	}
 	for _, aStr := range strings.Split(addr, ",") {
 		aStr = strings.TrimSpace(aStr)
 		if aStr == "" {
@@ -605,7 +650,7 @@ func (a *Adapter) ApplyWireGuardConfig(conf string, turnIPs []string, bypassDoma
 
 	// Bypass ставим ПОСЛЕ туннельных маршрутов (более специфичный /32
 	// выигрывает у 0/1), но с next-hop, снятым до них.
-	ApplyTurnIPsBypass(turnIPs, hops)
+	a.ApplyTurnIPsBypass(turnIPs, hops)
 	AddKernelBypassRoutes(bypassDomains)
 
 	a.wgConfigured = true
@@ -631,11 +676,13 @@ func (a *Adapter) ApplyRawTUNConfig(ip, dnsCSV string, mtu int, turnIPs []string
 	}
 	a.rawTunFD = tunFd
 
-	// Bypass-адреса: TURN-релеи + DNS из RAWCONF. Next-hop'ы снимаем ДО
-	// SetupRawTUN (иначе 0/1+128/1 уже завернут RouteGet в туннель).
+	// Bypass-адреса: TURN-релеи + DNS из RAWCONF, но только адреса Яндекс DNS.
+	// Прочие DNS (Cloudflare, Google, custom) ходят через туннель.
+	// DoH от Яндекса (common.dot.dns.yandex.net) резолвится в те же IP — покрывается автоматически.
+	// Next-hop'ы снимаем ДО SetupRawTUN (иначе 0/1+128/1 уже завернут RouteGet в туннель).
 	bypassIPs := append([]string{}, turnIPs...)
 	for _, dnsIP := range strings.Split(dnsCSV, ",") {
-		if dnsIP = strings.TrimSpace(dnsIP); dnsIP != "" {
+		if dnsIP = strings.TrimSpace(dnsIP); isYandexDNS(dnsIP) {
 			bypassIPs = append(bypassIPs, dnsIP)
 		}
 	}
@@ -652,7 +699,7 @@ func (a *Adapter) ApplyRawTUNConfig(ip, dnsCSV string, mtu int, turnIPs []string
 
 	// Обход ставим ПОСЛЕ туннельных маршрутов (более специфичный /32
 	// выигрывает у 0/1), но с next-hop, снятым до них.
-	ApplyTurnIPsBypass(bypassIPs, hops)
+	a.ApplyTurnIPsBypass(bypassIPs, hops)
 	AddKernelBypassRoutes(bypassDomains)
 
 	// Test connectivity
@@ -678,6 +725,7 @@ func (a *Adapter) teardownWGLocked() error {
 	if !a.wgConfigured {
 		return nil
 	}
+	a.clearBypassRoutesLocked()
 	TeardownWG()
 	a.wgConfigured = false
 	return nil
@@ -691,8 +739,23 @@ func (a *Adapter) teardownRawLocked() {
 		_ = a.rawTunFD.Close()
 		a.rawTunFD = nil
 	}
-	TeardownTunnelRoutes()
+	a.clearBypassRoutesLocked()
+	raw.TeardownRawTUN()
 	a.rawConfigured = false
+}
+
+// clearBypassRoutesLocked удаляет все /32 и /128 bypass-маршруты, добавленные
+// ApplyTurnIPsBypass (TURN-серверы и Яндекс DNS). Вызывать под a.mu.
+func (a *Adapter) clearBypassRoutesLocked() {
+	for _, ipnet := range a.bypassRoutes {
+		dst := ipnet // копия для передачи указателя
+		if err := netlink.RouteDel(&netlink.Route{Dst: &dst}); err != nil {
+			log.Printf("[ADAPTER] bypass cleanup: RouteDel %s: %v", ipnet.String(), err)
+		} else {
+			log.Printf("[ADAPTER] bypass cleanup: удалён маршрут %s", ipnet.String())
+		}
+	}
+	a.bypassRoutes = nil
 }
 
 // parseWGConfig parses a WireGuard config string.
@@ -824,6 +887,20 @@ type turnNextHop struct {
 }
 
 // probeNextHops спрашивает у ядра текущий маршрут к каждому IP (шлюз и
+// isYandexDNS возвращает true, если ip принадлежит Яндекс DNS.
+// Полный список: 77.88.8.8, 77.88.8.1 (основные),
+// 77.88.8.88, 77.88.8.2 (безопасный), 77.88.8.7, 77.88.8.3 (семейный).
+// DoH-эндпоинты Яндекса (common.dot.dns.yandex.net) резолвятся в те же IP.
+func isYandexDNS(ip string) bool {
+	switch ip {
+	case "77.88.8.8", "77.88.8.1",
+		"77.88.8.88", "77.88.8.2",
+		"77.88.8.7", "77.88.8.3":
+		return true
+	}
+	return false
+}
+
 // интерфейс) — вызывать ДО добавления туннельных маршрутов, иначе ядро
 // ответит маршрутом в туннель. Не зависит от наличия дефолтного маршрута
 // (в основной таблице его может не быть — onlink-конфигурации, policy
@@ -854,7 +931,7 @@ func probeNextHops(ips []string) map[string]turnNextHop {
 // ApplyTurnIPsBypass adds /32 (или /128) routes so TURN traffic bypasses
 // the tunnel, используя next-hop'ы, снятые до поднятия туннеля.
 // RouteReplace, чтобы повторный вызов не падал с EEXIST.
-func ApplyTurnIPsBypass(turnIPs []string, hops map[string]turnNextHop) {
+func (a *Adapter) ApplyTurnIPsBypass(turnIPs []string, hops map[string]turnNextHop) {
 	for _, ip := range turnIPs {
 		if ip == "" {
 			continue
@@ -889,10 +966,13 @@ func ApplyTurnIPsBypass(turnIPs []string, hops map[string]turnNextHop) {
 		}
 		if err := netlink.RouteReplace(rt); err != nil {
 			log.Printf("[ADAPTER] TURN bypass: не удалось добавить маршрут %s/%d: %v", ip, bits, err)
-		} else if h.gw != nil {
-			log.Printf("[ADAPTER] TURN bypass: %s/%d via %s", ip, bits, h.gw.String())
 		} else {
-			log.Printf("[ADAPTER] TURN bypass: %s/%d dev ifidx=%d (onlink)", ip, bits, h.ifIdx)
+			a.bypassRoutes = append(a.bypassRoutes, *ipnet)
+			if h.gw != nil {
+				log.Printf("[ADAPTER] TURN bypass: %s/%d via %s", ip, bits, h.gw.String())
+			} else {
+				log.Printf("[ADAPTER] TURN bypass: %s/%d dev ifidx=%d (onlink)", ip, bits, h.ifIdx)
+			}
 		}
 	}
 }

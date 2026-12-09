@@ -13,7 +13,7 @@ let
 
   qwdtt-package = pkgs.buildGoModule {
     pname = "qwdtt";
-    version = "1.5.0";
+    version = "1.5.1";
 
     # Единый бинарник: ядро VPN (go_client) встроено (internal/goclient,
     # self-reexec), отдельный артефакт не собирается.

@@ -8,7 +8,7 @@
 
 qWDTT-linux помогает управлять VPN-профилями из терминала: подключаться вручную или автоматически переключаться между профилями, проверять доступность серверов, настраивать DNS и исключения из туннеля, а также импортировать и распространять профили.
 
-> Документация описывает возможности и команды проекта. Доступность конкретного сервера, профиля или способа подключения зависит от его конфигурации (смотрите 'qwdtt test --help').
+> Документация описывает возможности и команды проекта. Доступность конкретного сервера, профиля или способа подключения зависит от его конфигурации.
 
 ## Содержание
 
@@ -97,7 +97,6 @@ qwdtt sub update "My VPN"
 
 ```bash
 qwdtt add myserver 'wdtt://IP:56000:56001:0:PASS:HASH1,HASH2'
-qwdtt test myserver
 qwdtt connect myserver
 ```
 
@@ -240,9 +239,9 @@ uname -m
 ```bash
 # Скачать и распаковать tarball нужной платформы
 # x86_64:
-curl -L https://github.com/segmenko/qWDTT-linux/releases/download/v1.5.0/qwdtt-linux-amd64.tar.gz | tar xz
+curl -L https://github.com/segmenko/qWDTT-linux/releases/download/v1.5.1/qwdtt-linux-amd64.tar.gz | tar xz
 # arm64:
-# curl -L https://github.com/segmenko/qWDTT-linux/releases/download/v1.5.0/qwdtt-linux-arm64.tar.gz | tar xz
+# curl -L https://github.com/segmenko/qWDTT-linux/releases/download/v1.5.1/qwdtt-linux-arm64.tar.gz | tar xz
 
 # Перейти в каталог
 cd qwdtt-linux-amd64
@@ -265,9 +264,9 @@ sudo setcap cap_net_admin+eip qwdtt
 
 ```bash
 # x86_64:
-curl -L -o qwdtt https://github.com/segmenko/qWDTT-linux/releases/download/v1.5.0/qwdtt-amd64
+curl -L -o qwdtt https://github.com/segmenko/qWDTT-linux/releases/download/v1.5.1/qwdtt-amd64
 # arm64:
-# curl -L -o qwdtt https://github.com/segmenko/qWDTT-linux/releases/download/v1.5.0/qwdtt-arm64
+# curl -L -o qwdtt https://github.com/segmenko/qWDTT-linux/releases/download/v1.5.1/qwdtt-arm64
 
 chmod +x qwdtt
 sudo mv qwdtt /usr/local/bin/
@@ -360,8 +359,6 @@ qwdtt con myserver -dns doh:https://dns.example.com/dns-query
 qwdtt debug
 # или watch -n 1 qwdtt debug
 
-# Тестирование работоспособности
-qwdtt test myserver
 
 # Просмотр лога профиля (по умолчанию последние 40 строк)
 qwdtt log estoniya
@@ -612,7 +609,7 @@ qwdtt bl unload -p socks-profile                      # для socks профи�
 - `-ro` - только read-only профили (имена с префиксом `ro-`)
 - `-sub` - только профили, управляемые подписками
 
-## Флаги test
+## Флаги test (не рекомендуется часто стучаться в turn)
 
 - `-ro` - тестировать только read-only профили
 - `-en` / `-enabled` - тестировать только включённые профили

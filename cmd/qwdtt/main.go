@@ -13,7 +13,7 @@ import (
 	"github.com/qwdtt/qwdtt/internal/subscription"
 )
 
-const version = "1.5.0"
+const version = "1.5.1"
 
 var usage = `qWDTT-linux v%s - VPN client via VK TURN servers
 

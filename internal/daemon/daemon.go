@@ -264,8 +264,59 @@ func ReadPidForProfile(profile string) (int, error) {
 	return pid, nil
 }
 
+// pidBelongsToQwdtt проверяет, что PID принадлежит живому процессу qwdtt
+// (защита от устаревшего pid-файла с рециклированным PID).
+func pidBelongsToQwdtt(pid int) bool {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil {
+		return false
+	}
+	return strings.Contains(string(data), "qwdtt")
+}
+
+// forceKillTree принудительно завершает процесс; если он — лидер группы
+// (демон go-daemon делает setsid), убивается вся группа, чтобы заодно
+// умерли go_client-подпроцессы. Если лидером группы процесс не является,
+// группу не трогаем (иначе можно убить шелл пользователя).
+func forceKillTree(pid int) {
+	if pgid, err := syscall.Getpgid(pid); err == nil && pgid == pid {
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	}
+	_ = syscall.Kill(pid, syscall.SIGKILL)
+}
+
+// waitPidExit ждёт, пока процесс завершится, не дольше timeout.
+func waitPidExit(pid int, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		time.Sleep(200 * time.Millisecond)
+		if !isProcessAlive(pid) {
+			return true
+		}
+	}
+	return !isProcessAlive(pid)
+}
+
+// gracefulStopTimeout — maximum time killDaemonProcess waits for the daemon to
+// exit after SIGINT before escalating to SIGKILL.
+//
+// Breakdown of the worst-case graceful path inside the daemon:
+//   - adapter.Stop() sends STOP+SIGINT to go_client and waits up to 3 s for a
+//     clean exit, then SIGKILL + 2 s more = 5 s total for go_client to die.
+//   - teardownNetwork (WireGuard / raw TUN removal) is fast (< 1 s).
+//   - Some slack for OS scheduling and signal delivery.
+//
+// 8 s comfortably covers this without the previous 12 s wait that matched the
+// old 10 s adapter timeout.
+const gracefulStopTimeout = 8 * time.Second
+
 func killDaemonProcess(pid int, profile string) bool {
 	if pid == os.Getpid() {
+		return false
+	}
+	if !pidBelongsToQwdtt(pid) {
+		// Устаревший pid-файл (PID перешёл другому процессу) — только чистим файл.
+		CleanupPidFile(profile)
 		return false
 	}
 
@@ -273,57 +324,83 @@ func killDaemonProcess(pid int, profile string) bool {
 	defer CleanupPidFile(profile)
 
 	_ = syscall.Kill(pid, syscall.SIGINT)
-	time.Sleep(2 * time.Second)
-
-	if isProcessAlive(pid) {
-		fmt.Printf("[*] Принудительное завершение PID: %d...\n", pid)
-		_ = syscall.Kill(pid, syscall.SIGKILL)
+	if waitPidExit(pid, gracefulStopTimeout) {
+		return true
 	}
+
+	fmt.Printf("[*] Принудительное завершение PID: %d...\n", pid)
+	forceKillTree(pid)
+	waitPidExit(pid, 2*time.Second)
 	return true
 }
 
-func KillByPgrep(targetProfile string) {
+// qwdttPids возвращает PID всех процессов qwdtt (кроме себя) через pgrep.
+func qwdttPids() []int {
 	cmd := exec.Command("pgrep", "-f", "qwdtt")
 	output, err := cmd.Output()
 	if err != nil {
+		return nil
+	}
+	var pids []int
+	for _, line := range strings.Split(strings.TrimSpace(string(output)), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		pid, err := strconv.Atoi(line)
+		if err != nil || pid == os.Getpid() {
+			continue
+		}
+		pids = append(pids, pid)
+	}
+	return pids
+}
+
+func pidCmdlineMatchesProfile(pid int, profile string) bool {
+	cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil {
+		return false
+	}
+	return strings.Contains(string(cmdline), profile)
+}
+
+func KillByPgrep(targetProfile string) {
+	pids := qwdttPids()
+	targets := make([]int, 0, len(pids))
+	for _, pid := range pids {
+		if pidCmdlineMatchesProfile(pid, targetProfile) {
+			targets = append(targets, pid)
+		}
+	}
+	if len(targets) == 0 {
 		return
 	}
-	pids := strings.Split(strings.TrimSpace(string(output)), "\n")
-	selfPID := fmt.Sprintf("%d", os.Getpid())
 
-	for _, pid := range pids {
-		pid = strings.TrimSpace(pid)
-		if pid == "" || pid == selfPID {
-			continue
-		}
-		cmdlinePath := fmt.Sprintf("/proc/%s/cmdline", pid)
-		cmdlineData, err := os.ReadFile(cmdlinePath)
-		if err != nil {
-			continue
-		}
-		if strings.Contains(string(cmdlineData), targetProfile) {
-			fmt.Printf("[*] Завершение процесса qwdtt (PID: %s) для профиля '%s'...\n", pid, targetProfile)
-			exec.Command("kill", "-INT", pid).Run()
-		}
+	for _, pid := range targets {
+		fmt.Printf("[*] Завершение процесса qwdtt (PID: %d) для профиля '%s'...\n", pid, targetProfile)
+		_ = syscall.Kill(pid, syscall.SIGINT)
 	}
 
-	time.Sleep(2 * time.Second)
-
-	for _, pid := range pids {
-		pid = strings.TrimSpace(pid)
-		if pid == "" || pid == selfPID {
-			continue
-		}
-		cmdlinePath := fmt.Sprintf("/proc/%s/cmdline", pid)
-		cmdlineData, err := os.ReadFile(cmdlinePath)
-		if err != nil {
-			continue
-		}
-		if strings.Contains(string(cmdlineData), targetProfile) {
-			if exec.Command("kill", "-0", pid).Run() == nil {
-				fmt.Printf("[*] Принудительное завершение PID: %s...\n", pid)
-				exec.Command("kill", "-9", pid).Run()
+	// Ждём graceful-остановку всех целей, потом эскалируем.
+	deadline := time.Now().Add(gracefulStopTimeout)
+	for time.Now().Before(deadline) {
+		alive := false
+		for _, pid := range targets {
+			if isProcessAlive(pid) {
+				alive = true
+				break
 			}
+		}
+		if !alive {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+
+	for _, pid := range targets {
+		if isProcessAlive(pid) {
+			fmt.Printf("[*] Принудительное завершение PID: %d...\n", pid)
+			forceKillTree(pid)
 		}
 	}
 }

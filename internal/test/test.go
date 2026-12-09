@@ -431,7 +431,7 @@ func testProfile(name string, timeout time.Duration, mode string, socksPort int,
 						connectErr = wr.Start(context.Background(), ev.Data)
 					} else {
 						turnIPs := c.GetTurnIPs()
-						connectErr = applyWGConfig(ev.Data, turnIPs)
+						connectErr = c.ApplyWireGuardConfig(ev.Data, turnIPs, nil)
 					}
 					if connectErr != nil {
 						fmt.Printf("  [✗] Connect (%v)\n", connectErr)
@@ -448,11 +448,8 @@ func testProfile(name string, timeout time.Duration, mode string, socksPort int,
 					}
 				}
 				if mode == "raw" && ev.Name == "raw_conf" && !connectPassed {
-					gw4, gw6 := wireguard.DefaultGateways()
-					if gw4 != nil || gw6 != nil {
-						turnIPs := c.GetTurnIPs()
-						wireguard.ApplyTurnIPsBypass(turnIPs, gw4, gw6)
-					}
+					// Bypass для TURN-IP уже выставлен адаптером через probeNextHops
+					// до поднятия туннельных маршрутов — повторно вызывать не нужно.
 					warmup := 2 * time.Second
 					if transport == "tcp" {
 						warmup = 3 * time.Second
@@ -638,7 +635,7 @@ func testProfileFromLink(link utils.WdttLink, timeout time.Duration, mode string
 						connectErr = wr.Start(context.Background(), ev.Data)
 					} else {
 						turnIPs := c.GetTurnIPs()
-						connectErr = applyWGConfig(ev.Data, turnIPs)
+						connectErr = c.ApplyWireGuardConfig(ev.Data, turnIPs, nil)
 					}
 					if connectErr != nil {
 						fmt.Printf("  [✗] Connect (%v)\n", connectErr)
@@ -655,11 +652,8 @@ func testProfileFromLink(link utils.WdttLink, timeout time.Duration, mode string
 					}
 				}
 				if mode == "raw" && ev.Name == "raw_conf" && !connectPassed {
-					gw4, gw6 := wireguard.DefaultGateways()
-					if gw4 != nil || gw6 != nil {
-						turnIPs := c.GetTurnIPs()
-						wireguard.ApplyTurnIPsBypass(turnIPs, gw4, gw6)
-					}
+					// Bypass для TURN-IP уже выставлен адаптером через probeNextHops
+					// до поднятия туннельных маршрутов — повторно вызывать не нужно.
 					warmup := 2 * time.Second
 					if transport == "tcp" {
 						warmup = 3 * time.Second
@@ -963,7 +957,10 @@ func hasCapNetAdmin() bool {
 }
 
 func applyWGConfig(conf string, turnIPs []string) error {
-	log.Printf("[*] Applying WG config with %d TURN IPs", len(turnIPs))
+	// Не используется — оставлена для совместимости с будущими вызовами.
+	// Реальное применение конфига происходит через c.ApplyWireGuardConfig.
+	_ = conf
+	_ = turnIPs
 	return nil
 }
 

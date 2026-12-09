@@ -19,7 +19,7 @@ func TestVersion(t *testing.T) {
 	if err := run([]string{"version"}, &out, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "v1.5.0") {
-		t.Fatalf("version output = %q, want v1.5.0", out.String())
+	if !strings.Contains(out.String(), "v1.5.1") {
+		t.Fatalf("version output = %q, want v1.5.1", out.String())
 	}
 }

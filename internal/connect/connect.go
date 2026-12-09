@@ -22,56 +22,58 @@ import (
 	"github.com/qwdtt/qwdtt/internal/captcha"
 	"github.com/qwdtt/qwdtt/internal/config"
 	coreconfig "github.com/qwdtt/qwdtt/internal/core/config"
+	coreraw "github.com/qwdtt/qwdtt/internal/core/raw"
 	"github.com/qwdtt/qwdtt/internal/daemon"
 	"github.com/qwdtt/qwdtt/internal/notify"
 	"github.com/qwdtt/qwdtt/internal/profile"
 	"github.com/qwdtt/qwdtt/internal/suspend"
+	"github.com/qwdtt/qwdtt/internal/wireguard"
 )
 
 // ConnectParams contains all parameters for a connect operation.
 type ConnectParams struct {
-	ProfileName      string
-	AutoSwitch       bool
-	AutoStop         bool
-	Workers          int
-	MTU              int
-	Hashes           string
-	DNS              string
-	CaptchaMode      string
-	Mode             string
-	SocksPort        int
-	SocksUser        string
-	SocksPass        string
-	SocksBindAddr    bool
-	SocksListen      string
-	RawPort          string
-	Transport        string
-	LogFlag          bool
-	BlackList        string
-	BlackListFile    string
+	ProfileName       string
+	AutoSwitch        bool
+	AutoStop          bool
+	Workers           int
+	MTU               int
+	Hashes            string
+	DNS               string
+	CaptchaMode       string
+	Mode              string
+	SocksPort         int
+	SocksUser         string
+	SocksPass         string
+	SocksBindAddr     bool
+	SocksListen       string
+	RawPort           string
+	Transport         string
+	LogFlag           bool
+	BlackList         string
+	BlackListFile     string
 	AutoSwitchTimeout time.Duration
-	GoClientBinary   string
-	NoDTLS           bool
-	ObfsMode         string
-	VkAuthMode       string
-	VkAnonPath       string
-	VkCredsFile      string
-	TeamsCacheFile   string
+	GoClientBinary    string
+	NoDTLS            bool
+	ObfsMode          string
+	VkAuthMode        string
+	VkAnonPath        string
+	VkCredsFile       string
+	TeamsCacheFile    string
 }
 
 // ConnectResult is the outcome of a connect attempt.
 type ConnectResult struct {
-	Connected  bool
-	WasResume  bool
-	Fatal      bool
-	Profile    string
-	Mode       string
-	Error      string
+	Connected bool
+	WasResume bool
+	Fatal     bool
+	Profile   string
+	Mode      string
+	Error     string
 }
 
 var (
-	daemonMode       atomic.Value
-	daemonBlRaw      atomic.Value
+	daemonMode        atomic.Value
+	daemonBlRaw       atomic.Value
 	daemonProfileName atomic.Value
 )
 
@@ -120,17 +122,24 @@ func Connect(params ConnectParams, stdout io.Writer) (*ConnectResult, error) {
 			config.RemoveSplitCfg(daemonProfile)
 			activeProfile := config.GetActiveProfile()
 			if activeProfile == daemonProfile {
-				if params.Mode != "raw" {
-					fmt.Fprintln(stdout, "[OK] WireGuard конфиг удален")
-				} else {
+				// Демон уже завершён — выполняем kernel-cleanup здесь,
+				// чтобы не оставлять висеть интерфейсы и маршруты в случае
+				// если демон был убит жёстко (SIGKILL) и не успел это сделать сам.
+				if params.Mode == "raw" {
+					coreraw.TeardownRawTUN()
 					fmt.Fprintln(stdout, "[OK] Raw TUN очищен")
+				} else {
+					_ = wireguard.TeardownWG()
+					fmt.Fprintln(stdout, "[OK] WireGuard конфиг удалён")
 				}
 				if cur := config.GetAutoswitchCurrentProfile(); cur != "" {
 					config.RemoveSplitCfg(cur)
 				}
 				config.ClearActiveProfile()
 			}
-			notify.NotifyDisconnectedSync(daemonProfile, params.Mode)
+			// Уведомление об отключении отправляет сам демон при обработке
+			// stopCh (NotifyDisconnectedSync, ограничение 1s) — здесь дубль
+			// не нужен и только добавлял до 2s к отключению.
 			fmt.Fprintf(stdout, "[OK] Профиль '%s' остановлен\n", daemonProfile)
 			return &ConnectResult{Connected: false, Profile: daemonProfile}, nil
 		}
@@ -272,6 +281,18 @@ func Connect(params ConnectParams, stdout io.Writer) (*ConnectResult, error) {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGUSR1, syscall.SIGUSR2)
 
 	stopCh := make(chan struct{})
+	var stopOnce sync.Once
+	stopDaemon := func() { stopOnce.Do(func() { close(stopCh) }) }
+	// Единожды: уведомление "отключено" при остановке демона. Гарантирует,
+	// что спонтанный разрыв (events closed / workers_completed) и последующий
+	// выход по stopCh не дадут два уведомления подряд. Отправляется
+	// синхронно (лимит 1s): демон завершается сразу после уведомления.
+	var stopNotified atomic.Bool
+	notifyStopped := func() {
+		if !stopNotified.Swap(true) {
+			notify.NotifyDisconnectedSync(dm.DaemonProfileName(), params.Mode)
+		}
+	}
 	sw := newSwitchProfileSignal()
 	go func() {
 		for sig := range sigCh {
@@ -287,7 +308,9 @@ func Connect(params ConnectParams, stdout io.Writer) (*ConnectResult, error) {
 			case syscall.SIGUSR2:
 				log.Println("[*] Переключение уровня логирования...")
 			default:
-				close(stopCh)
+				// sync.Once: повторный SIGINT/SIGTERM не должен
+				// паниковать на close уже закрытого канала.
+				stopDaemon()
 			}
 		}
 	}()
@@ -353,6 +376,7 @@ func Connect(params ConnectParams, stdout io.Writer) (*ConnectResult, error) {
 		for idx, currentProfile := range profiles {
 			select {
 			case <-stopCh:
+				notifyStopped()
 				return &ConnectResult{Connected: false, Profile: currentProfile, Mode: params.Mode}, nil
 			default:
 			}
@@ -369,6 +393,7 @@ func Connect(params ConnectParams, stdout io.Writer) (*ConnectResult, error) {
 							select {
 							case <-time.After(waitTime):
 							case <-stopCh:
+								notifyStopped()
 								return &ConnectResult{Connected: false, Profile: currentProfile, Mode: params.Mode}, nil
 							}
 						}
@@ -398,6 +423,7 @@ func Connect(params ConnectParams, stdout io.Writer) (*ConnectResult, error) {
 					splitCfg,
 					!params.AutoSwitch,
 					params.AutoSwitch,
+					notifyStopped,
 					cs,
 					stdout,
 					params.GoClientBinary,
@@ -416,11 +442,12 @@ func Connect(params ConnectParams, stdout io.Writer) (*ConnectResult, error) {
 					log.Println("[ERROR] Критическая ошибка при настройке туннеля — авто-переключение остановлено.")
 					daemon.CleanupPidFile(daemonProfile)
 					config.RemoveSplitCfg(daemonProfile)
-							return &ConnectResult{Connected: false, Profile: currentProfile, Mode: params.Mode, Fatal: true}, nil
+					return &ConnectResult{Connected: false, Profile: currentProfile, Mode: params.Mode, Fatal: true}, nil
 				}
 
 				select {
 				case <-stopCh:
+					notifyStopped()
 					return &ConnectResult{Connected: false, Profile: currentProfile, Mode: params.Mode}, nil
 				default:
 				}
@@ -477,6 +504,7 @@ func tryConnectProfile(
 	splitCfg *wireguardSplitConfig,
 	shouldSetActive bool,
 	skipActiveProfileClear bool,
+	notifyStopped func(),
 	cs *captcha.CaptchaSocket,
 	stdout io.Writer,
 	goClientBinary string,
@@ -535,7 +563,7 @@ func tryConnectProfile(
 	log.Printf("[КЛИЕНТ] Workers: %d", workers)
 	if mode == "socks" {
 		log.Printf("[КЛИЕНТ] Mode: SOCKS5 on port %d", socksPort)
-	} else 	if mode == "raw" {
+	} else if mode == "raw" {
 		log.Printf("[КЛИЕНТ] Mode: raw IP (no WireGuard)")
 	}
 	log.Println("[КЛИЕНТ] ══════════════════════════════════════════════════")
@@ -548,31 +576,31 @@ func tryConnectProfile(
 
 	// Build go_client config
 	cfg := coreconfig.Config{
-		PeerAddr:         prof.PeerAddr,
-		Password:         prof.Password,
-		Hashes:           prof.Hashes,
-		Listen:           prof.Listen,
-		TurnHosts:        prof.TurnHosts,
-		TurnPort:         prof.TurnPort,
-		DeviceID:         deviceID,
-		Workers:          workers,
-		CaptchaMode:      captchaMode,
-		MTU:              mtu,
-		DNS:              dnsArg,
-		Mode:             mode,
-		SocksPort:        socksPort,
-		SocksUser:        socksUser,
-		SocksPass:        socksPass,
-		RawMode:          mode == "raw",
-		RawPort:          rawPort,
-		Transport:        transport,
-		VkAuthMode:       prof.VkAuthMode,
+		PeerAddr:           prof.PeerAddr,
+		Password:           prof.Password,
+		Hashes:             prof.Hashes,
+		Listen:             prof.Listen,
+		TurnHosts:          prof.TurnHosts,
+		TurnPort:           prof.TurnPort,
+		DeviceID:           deviceID,
+		Workers:            workers,
+		CaptchaMode:        captchaMode,
+		MTU:                mtu,
+		DNS:                dnsArg,
+		Mode:               mode,
+		SocksPort:          socksPort,
+		SocksUser:          socksUser,
+		SocksPass:          socksPass,
+		RawMode:            mode == "raw",
+		RawPort:            rawPort,
+		Transport:          transport,
+		VkAuthMode:         prof.VkAuthMode,
 		GoClientBinaryPath: goClientBinary,
-		NoDTLS:           noDTLS,
-		ObfsMode:         obfMode,
-		VkAnonPath:       vkAnonPath,
-		VkCredsFile:      vkCredsFile,
-		TeamsCacheFile:   teamsCacheFile,
+		NoDTLS:             noDTLS,
+		ObfsMode:           obfMode,
+		VkAnonPath:         vkAnonPath,
+		VkCredsFile:        vkCredsFile,
+		TeamsCacheFile:     teamsCacheFile,
 	}
 
 	// CLI-флаги VK-авторизации перекрывают значения из профиля
@@ -716,9 +744,10 @@ func tryConnectProfile(
 		case <-stopCh:
 			c.Stop()
 			if !skipActiveProfileClear {
-				notify.NotifyDisconnectedSync(profileName, mode)
 				config.ClearActiveProfile()
 			}
+			// Уведомление об отключении отправляет внешний цикл демона
+			// при выходе по stopCh (notifyStopped, идемпотентно).
 			return false, false, false
 		case <-switchProfileCh:
 			log.Printf("[*] Принудительное переключение с профиля '%s'...", profileName)
@@ -726,8 +755,11 @@ func tryConnectProfile(
 			return false, false, false
 		case ev, ok := <-events:
 			if !ok {
-					if !skipActiveProfileClear {
-					notify.NotifyDisconnectedSync(profileName, mode)
+				if !skipActiveProfileClear {
+					// go_client умер спонтанно; демон сейчас завершится.
+					// notifyStopped идемпотентен: если одновременно пришёл
+					// stopCh, второго уведомления не будет.
+					notifyStopped()
 					config.ClearActiveProfile()
 				}
 				return false, false, false
@@ -751,7 +783,7 @@ func tryConnectProfile(
 					}
 				case "disconnected":
 					log.Println("[*] Отключено")
-							if !skipActiveProfileClear {
+					if !skipActiveProfileClear {
 						config.ClearActiveProfile()
 					}
 					return false, false, false
@@ -765,7 +797,7 @@ func tryConnectProfile(
 					notify.NotifyError(profileName, ev.Message)
 					log.Printf("[!] %s", ev.Message)
 					c.Stop()
-							if !skipActiveProfileClear {
+					if !skipActiveProfileClear {
 						config.ClearActiveProfile()
 					}
 					return false, false, false
@@ -845,7 +877,7 @@ func tryConnectProfile(
 								notify.NotifyError(profileName, "Туннель не работает")
 								log.Printf("[ERROR] Туннель не работает: %v", err)
 								c.Stop()
-													if !skipActiveProfileClear {
+								if !skipActiveProfileClear {
 									config.ClearActiveProfile()
 								}
 								return false, false, autoSwitch
@@ -907,8 +939,8 @@ func tryConnectProfile(
 					}
 				} else if ev.Name == "workers_completed" {
 					log.Println("[*] All workers completed")
-							if !skipActiveProfileClear {
-						notify.NotifyDisconnectedSync(profileName, mode)
+					if !skipActiveProfileClear {
+						notifyStopped()
 						config.ClearActiveProfile()
 					}
 					return false, false, false
@@ -930,7 +962,10 @@ func tryConnectProfile(
 			log.Println("\n[*] Обнаружен resume, переподключение...")
 			c.Stop()
 			if !skipActiveProfileClear {
-				notify.NotifyDisconnectedSync(profileName, mode)
+				// Демон продолжает работать (reconnect после resume),
+				// поэтому async-уведомление безопасно и не тормозит
+				// переподключение.
+				notify.NotifyDisconnected(profileName, mode)
 				config.ClearActiveProfile()
 			}
 			return false, true, false
