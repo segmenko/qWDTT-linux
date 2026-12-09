@@ -18,8 +18,8 @@ import (
 	"github.com/qwdtt/qwdtt/internal/captcha"
 	"github.com/qwdtt/qwdtt/internal/config"
 	"github.com/qwdtt/qwdtt/internal/connect"
+	coreraw "github.com/qwdtt/qwdtt/internal/core/raw"
 	"github.com/qwdtt/qwdtt/internal/daemon"
-	"github.com/qwdtt/qwdtt/internal/notify"
 	"github.com/qwdtt/qwdtt/internal/profile"
 	"github.com/qwdtt/qwdtt/internal/subscription"
 	"github.com/qwdtt/qwdtt/internal/test"
@@ -127,13 +127,13 @@ func cmdAdd(args []string, stdout io.Writer) error {
 	}
 
 	p := profile.ProfileData{
-		PeerAddr:     link.IP + ":" + link.DTLSPort,
-		Password:     link.Password,
-		Hashes:       link.Hashes,
-		Listen:       listen,
-		Workers:      workers,
-		DeviceID:     devID,
-		VkAuthMode:   "teams",
+		PeerAddr:   link.IP + ":" + link.DTLSPort,
+		Password:   link.Password,
+		Hashes:     link.Hashes,
+		Listen:     listen,
+		Workers:    workers,
+		DeviceID:   devID,
+		VkAuthMode: "teams",
 	}
 
 	if profileExisted && len(existing.Groups) > 0 {
@@ -480,7 +480,7 @@ func cmdList(args []string, stdout io.Writer) error {
 		priority     int
 		groups       []string
 		active       bool
-		mode       string // "tun" or "socks" or "raw" (only set if active)
+		mode         string // "tun" or "socks" or "raw" (only set if active)
 		socksPort    int    // SOCKS5 port (only set if active)
 		readOnly     bool
 		subscription string // subscription name if managed, "" otherwise
@@ -612,7 +612,7 @@ func cmdList(args []string, stdout io.Writer) error {
 			// Handle flags that may take values
 			name := strings.TrimLeft(arg, "-")
 			if name == "en" || name == "enabled" || name == "dis" || name == "disabled" ||
-			   name == "ro" || name == "active" || name == "A" || name == "sub" || name == "no-ip" {
+				name == "ro" || name == "active" || name == "A" || name == "sub" || name == "no-ip" {
 				// boolean flags, handled by flag.NewFlagSet
 				continue
 			}
@@ -631,7 +631,7 @@ func cmdList(args []string, stdout io.Writer) error {
 			flagArgs = append(flagArgs, arg)
 			name := strings.TrimLeft(arg, "-")
 			if name == "en" || name == "enabled" || name == "dis" || name == "disabled" ||
-			   name == "ro" || name == "active" || name == "A" || name == "sub" || name == "no-ip" {
+				name == "ro" || name == "active" || name == "A" || name == "sub" || name == "no-ip" {
 				// boolean flag, no value
 				continue
 			}
@@ -1364,13 +1364,18 @@ func cmdDisconnect(args []string, stdout, stderr io.Writer) error {
 	config.RemoveSplitCfg(profileName)
 
 	if config.GetActiveProfile() == profileName {
+		// Демон уже завершён — выполняем fallback kernel-cleanup для обоих
+		// режимов (tun и raw). Каждая функция является no-op, если
+		// соответствующего интерфейса нет, поэтому вызывать обе безопасно.
 		if err := wireguard.TeardownWG(); err == nil {
 			fmt.Fprintln(stdout, "[OK] WireGuard конфиг удалён")
 		}
+		coreraw.TeardownRawTUN()
 		config.ClearActiveProfile()
 	}
 
-	notify.NotifyDisconnectedSync(profileName, "tun")
+	// Уведомление об отключении отправляет сам демон при обработке stopCh
+	// (NotifyDisconnectedSync, ограничение 1s) до своего завершения.
 	fmt.Fprintln(stdout, "[OK] Отключено")
 	return nil
 }
@@ -1396,7 +1401,7 @@ func cmdSwitch(stdout, stderr io.Writer) error {
 
 func cmdDebug(args []string, stdout, stderr io.Writer) error {
 	// Basic debug info
-	fmt.Fprintf(stdout, "qWDTT-linux v1.5.0 debug info:\n")
+	fmt.Fprintf(stdout, "qWDTT-linux v1.5.1 debug info:\n")
 	fmt.Fprintf(stdout, "  Config dir: %s\n", config.ConfigDir())
 	fmt.Fprintf(stdout, "  Active profile: %s\n", config.GetActiveProfile())
 	fmt.Fprintf(stdout, "  Autoswitch current: %s\n", config.GetAutoswitchCurrentProfile())

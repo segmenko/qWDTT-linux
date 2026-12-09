@@ -20,7 +20,7 @@
           ({ buildGoModule, lib }:
             buildGoModule {
               pname = "qwdtt";
-              version = "1.5.0";
+              version = "1.5.1";
 
               # Ядро VPN (go_client) входит в этот же бинарник
               # (internal/goclient, self-reexec) — отдельного артефакта нет.
