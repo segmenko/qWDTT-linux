@@ -3,7 +3,6 @@ package captcha
 import (
 	"bufio"
 	"fmt"
-	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -15,14 +14,19 @@ import (
 	"github.com/qwdtt/qwdtt/internal/daemon"
 )
 
+// BlReloadHandler re-applies bypass routes for the running daemon from the
+// new bl-file (empty path = unload, keep only inline -bl domains).
+type BlReloadHandler func(newFile string) (string, error)
+
 type CaptchaSocket struct {
-	path     string
-	listener net.Listener
-	solveCh  chan string
-	closed   bool
-	router   atomic.Pointer[corenet.Router]
-	mode     atomic.Value // string: "tun" / "socks" / "raw"
+	path      string
+	listener  net.Listener
+	solveCh   chan string
+	closed    bool
+	router    atomic.Pointer[corenet.Router]
+	mode      atomic.Value // string: "tun" / "socks" / "raw"
 	socksPort atomic.Int64
+	blReload  atomic.Value // BlReloadHandler
 }
 
 func NewCaptchaSocket(profile string) *CaptchaSocket {
@@ -42,6 +46,14 @@ func (cs *CaptchaSocket) SetStatus(mode string, socksPort int) {
 
 func (cs *CaptchaSocket) SetRouter(r *corenet.Router) {
 	cs.router.Store(r)
+}
+
+// SetBlReloadHandler registers the BL_RELOAD handler (registered by the
+// connect daemon, which owns mode/-bl state and the live bypass targets).
+func (cs *CaptchaSocket) SetBlReloadHandler(h BlReloadHandler) {
+	if h != nil {
+		cs.blReload.Store(h)
+	}
 }
 
 func (cs *CaptchaSocket) Start() error {
@@ -84,7 +96,7 @@ func (cs *CaptchaSocket) handleConn(conn net.Conn) {
 		}
 		if strings.HasPrefix(line, "BL_RELOAD|") {
 			newFile := strings.TrimPrefix(line, "BL_RELOAD|")
-			fmt.Fprintf(conn, "%s\n", handleBlReload(newFile))
+			fmt.Fprintf(conn, "%s\n", cs.handleBlReload(newFile))
 			break
 		}
 		if line == "GET_BL" {
@@ -194,23 +206,16 @@ func SocketDir() string {
 	return filepath.Dir(daemon.SocketPath(""))
 }
 
-// handleBlReload reloads bypass domains from a BL file and returns a status string.
-func handleBlReload(newFile string) string {
-	if newFile == "" {
-		return "RELOAD_OK|bl-reload: empty file path"
+// handleBlReload re-applies the bypass routes for the running daemon via the
+// registered handler and returns the wire reply line.
+func (cs *CaptchaSocket) handleBlReload(newFile string) string {
+	h, _ := cs.blReload.Load().(BlReloadHandler)
+	if h == nil {
+		return "RELOAD_ERR|bl reload handler not configured"
 	}
-	data, err := os.ReadFile(newFile)
+	summary, err := h(newFile)
 	if err != nil {
-		return fmt.Sprintf("RELOAD_ERROR|failed to read bl file: %v", err)
+		return "RELOAD_ERR|" + err.Error()
 	}
-	domains := make([]string, 0)
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		domains = append(domains, line)
-	}
-	log.Printf("[КАПЧА] BL_RELOAD: loaded %d domains from %s", len(domains), newFile)
-	return fmt.Sprintf("RELOAD_OK|%d domains loaded from %s", len(domains), newFile)
+	return "RELOAD_OK|" + summary
 }

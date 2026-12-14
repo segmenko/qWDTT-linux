@@ -3,8 +3,8 @@
 package wireguard
 
 import (
-	"context"
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -25,7 +25,6 @@ import (
 
 	"github.com/qwdtt/qwdtt/internal/config"
 	coreraw "github.com/qwdtt/qwdtt/internal/core/raw"
-	corewireproxy "github.com/qwdtt/qwdtt/internal/core/wireproxy"
 	"github.com/qwdtt/qwdtt/internal/daemon"
 )
 
@@ -89,6 +88,29 @@ func saveSplitCache(entry splitCacheEntry) {
 	_ = os.WriteFile(splitCachePath(), data, 0o600)
 }
 
+// markedGoResolver returns a Go resolver whose upstream sockets carry
+// DNSRedirectMark (SO_MARK), so the daemon's own resolution queries skip
+// the DNS interceptor redirect. Marking is best-effort: if setsockopt fails
+// (no CAP_NET_ADMIN), the dial proceeds unmarked.
+func markedGoResolver() *net.Resolver {
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			d := &net.Dialer{
+				Control: func(network, address string, c syscall.RawConn) error {
+					var serr error
+					err := c.Control(func(fd uintptr) {
+						serr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_MARK, int(DNSRedirectMark))
+					})
+					_ = serr // best-effort; unmarked dial still works
+					return err
+				},
+			}
+			return d.DialContext(ctx, network, address)
+		},
+	}
+}
+
 func ResolveDomainIPs(domains []string) ([]string, []string, error) {
 	if len(domains) == 0 {
 		return nil, nil, fmt.Errorf("no domains provided")
@@ -112,30 +134,37 @@ func ResolveDomainIPs(domains []string) ([]string, []string, error) {
 		return entry.IPv4s, entry.IPv6s, nil
 	}
 
-	resolver := &net.Resolver{PreferGo: true}
 	seen := make(map[string]struct{})
 	var ipv4s, ipv6s []string
+	addIP := func(ip net.IP) {
+		var s string
+		if ip4 := ip.To4(); ip4 != nil {
+			s = ip4.String()
+		} else {
+			s = ip.String()
+		}
+		if _, ok := seen[s]; ok {
+			return
+		}
+		seen[s] = struct{}{}
+		if ip.To4() != nil {
+			ipv4s = append(ipv4s, s)
+		} else {
+			ipv6s = append(ipv6s, s)
+		}
+	}
+
+	// First pass: literal IPs and CIDRs need no DNS.
+	var names []string
 	for _, d := range domains {
 		if ip := net.ParseIP(d); ip != nil {
-			if ip4 := ip.To4(); ip4 != nil {
-				s := ip4.String()
-				if _, ok := seen[s]; !ok {
-					seen[s] = struct{}{}
-					ipv4s = append(ipv4s, s)
-				}
-			} else {
-				s := ip.String()
-				if _, ok := seen[s]; !ok {
-					seen[s] = struct{}{}
-					ipv6s = append(ipv6s, s)
-				}
-			}
+			addIP(ip)
 			continue
 		}
-		if _, _, err := net.ParseCIDR(d); err == nil {
+		if ip, _, err := net.ParseCIDR(d); err == nil {
 			if _, ok := seen[d]; !ok {
 				seen[d] = struct{}{}
-				if net.ParseIP(d).To4() != nil {
+				if ip.To4() != nil {
 					ipv4s = append(ipv4s, d)
 				} else {
 					ipv6s = append(ipv6s, d)
@@ -143,23 +172,43 @@ func ResolveDomainIPs(domains []string) ([]string, []string, error) {
 			}
 			continue
 		}
-		addrs, err := resolver.LookupIPAddr(context.Background(), d)
-		if err != nil {
-			continue
+		names = append(names, d)
+	}
+
+	// Second pass: resolve names concurrently (bounded) with a batch
+	// timeout, using a resolver whose sockets are SO_MARK-ed so its own
+	// queries are not redirected into the DNS interceptor.
+	if len(names) > 0 {
+		resolver := markedGoResolver()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		results := make([][]net.IPAddr, len(names))
+		workers := 8
+		if len(names) < workers {
+			workers = len(names)
 		}
-		for _, addr := range addrs {
-			if ip4 := addr.IP.To4(); ip4 != nil {
-				s := ip4.String()
-				if _, ok := seen[s]; !ok {
-					seen[s] = struct{}{}
-					ipv4s = append(ipv4s, s)
+		jobs := make(chan int)
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					addrs, err := resolver.LookupIPAddr(ctx, names[idx])
+					if err == nil {
+						results[idx] = addrs
+					}
 				}
-			} else {
-				s := addr.IP.String()
-				if _, ok := seen[s]; !ok {
-					seen[s] = struct{}{}
-					ipv6s = append(ipv6s, s)
-				}
+			}()
+		}
+		for i := range names {
+			jobs <- i
+		}
+		close(jobs)
+		wg.Wait()
+		for _, addrs := range results {
+			for _, addr := range addrs {
+				addIP(addr.IP)
 			}
 		}
 	}
@@ -199,12 +248,25 @@ func cidrNet(cidr string) *net.IPNet {
 	return ipnet
 }
 
-func routeViaGateway(cidr string, gateway net.IP) error {
-	return netlink.RouteReplace(&netlink.Route{Dst: cidrNet(cidr), Gw: gateway})
+// Gateway is a default-route next hop: gateway IP plus the output device
+// index of the default route it came from. The device index is required by
+// the kernel for link-local next hops (fe80::/10, the usual IPv6 gateway
+// form) — without it RouteReplace fails with EINVAL.
+type Gateway struct {
+	IP        net.IP
+	LinkIndex int
+}
+
+func routeViaGateway(cidr string, gateway Gateway) error {
+	return netlink.RouteReplace(&netlink.Route{Dst: cidrNet(cidr), Gw: gateway.IP, LinkIndex: gateway.LinkIndex})
 }
 
 func isDefaultRoute(r *netlink.Route) bool {
-	return r.Dst == nil
+	if r == nil || r.Dst == nil || r.Dst.IP == nil {
+		return true
+	}
+	ones, bits := r.Dst.Mask.Size()
+	return bits > 0 && ones == 0
 }
 
 func defaultGateway() net.IP {
@@ -219,13 +281,20 @@ func defaultGateway() net.IP {
 }
 
 func DefaultGateways() (ipv4, ipv6 net.IP) {
+	gw4, gw6 := DefaultGatewayRoutes()
+	return gw4.IP, gw6.IP
+}
+
+// DefaultGatewayRoutes returns the first IPv4 and IPv6 default gateways with
+// their output device indexes (needed for link-local next hops).
+func DefaultGatewayRoutes() (gw4, gw6 Gateway) {
 	if routes, e := netlink.RouteList(nil, netlink.FAMILY_ALL); e == nil {
 		for _, r := range routes {
 			if isDefaultRoute(&r) && r.Gw != nil {
-				if r.Gw.To4() != nil && ipv4 == nil {
-					ipv4 = r.Gw
-				} else if r.Gw.To4() == nil && ipv6 == nil {
-					ipv6 = r.Gw
+				if r.Gw.To4() != nil && gw4.IP == nil {
+					gw4 = Gateway{IP: r.Gw, LinkIndex: r.LinkIndex}
+				} else if r.Gw.To4() == nil && gw6.IP == nil {
+					gw6 = Gateway{IP: r.Gw, LinkIndex: r.LinkIndex}
 				}
 			}
 		}
@@ -233,12 +302,12 @@ func DefaultGateways() (ipv4, ipv6 net.IP) {
 	return
 }
 
-func AddKernelBypassRoutes(domains []string, gw4, gw6 net.IP) []string {
+func AddKernelBypassRoutes(domains []string, gw4, gw6 Gateway) []string {
 	if len(domains) == 0 {
 		return nil
 	}
 
-		ipv4s, ipv6s, err := ResolveDomainIPs(domains)
+	ipv4s, ipv6s, err := ResolveDomainIPs(domains)
 	if err != nil {
 		fmt.Printf("[WARNING] Не удалось резолвить домены для обхода: %v\n", err)
 		return nil
@@ -254,7 +323,7 @@ func AddKernelBypassRoutes(domains []string, gw4, gw6 net.IP) []string {
 
 	var routes []string
 	for _, ip := range ipv4s {
-		if gw4 == nil {
+		if gw4.IP == nil {
 			continue
 		}
 		cidr := toCIDRRoute(ip)
@@ -266,7 +335,7 @@ func AddKernelBypassRoutes(domains []string, gw4, gw6 net.IP) []string {
 		routes = append(routes, cidr)
 	}
 	for _, ip := range ipv6s {
-		if gw6 == nil {
+		if gw6.IP == nil {
 			continue
 		}
 		cidr := toCIDRRoute(ip)
@@ -291,6 +360,29 @@ func clearSplitRoutes() {
 
 func ClearKernelBypassRoutes() {
 	clearSplitRoutes()
+}
+
+// ClearBypassRoutes deletes the given CIDR routes from the kernel routing
+// table. Each entry may be a bare IP (auto-converted to /32) or a CIDR string.
+// Non-existent routes are silently skipped so the function is safe to call
+// multiple times (e.g. daemon cleaned up, CLI fallback re-runs). Used by the
+// disconnect path to remove orphaned bypass routes that a dead daemon
+// (e.g. after SIGKILL) could not clean up itself.
+func ClearBypassRoutes(cidrs []string) error {
+	var lastErr error
+	for _, cidr := range cidrs {
+		dst := cidrNet(cidr)
+		if dst == nil {
+			continue
+		}
+		if err := netlink.RouteDel(&netlink.Route{Dst: dst}); err != nil {
+			if os.IsNotExist(err) || errors.Is(err, syscall.ESRCH) || errors.Is(err, syscall.EINVAL) {
+				continue
+			}
+			lastErr = err
+		}
+	}
+	return lastErr
 }
 
 func dedupKeepOrder(src []string) []string {
@@ -333,7 +425,7 @@ func IsKernelInterfaceActive() bool {
 	return err == nil
 }
 
-func ApplyTurnIPsBypass(turnIPs []string, gw4, gw6 net.IP) {
+func ApplyTurnIPsBypass(turnIPs []string, gw4, gw6 Gateway) {
 	routedTurnIPs = nil
 	for _, turnIP := range turnIPs {
 		if turnIP == "" {
@@ -344,13 +436,13 @@ func ApplyTurnIPsBypass(turnIPs []string, gw4, gw6 net.IP) {
 			continue
 		}
 		cidr := toCIDRRoute(turnIP)
-		var gw net.IP
+		var gw Gateway
 		if ip.To4() != nil {
 			gw = gw4
 		} else {
 			gw = gw6
 		}
-		if gw == nil {
+		if gw.IP == nil {
 			continue
 		}
 		if e := routeViaGateway(cidr, gw); e != nil {
@@ -359,41 +451,6 @@ func ApplyTurnIPsBypass(turnIPs []string, gw4, gw6 net.IP) {
 			routedTurnIPs = append(routedTurnIPs, cidr)
 		}
 	}
-}
-
-func LoadBypassRoutesFile(path string) ([]string, error) {
-	expandedPath := path
-	if strings.HasPrefix(path, "~") {
-		home, err := os.UserHomeDir()
-		if err == nil {
-			expandedPath = filepath.Join(home, path[1:])
-		}
-	}
-	data, err := os.ReadFile(expandedPath)
-	if err != nil {
-		return nil, err
-	}
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return nil, err
-	}
-	var domains []string
-	if bypassRoutes, ok := raw["bypassRoutes"]; ok {
-		var arr []string
-		if err := json.Unmarshal(bypassRoutes, &arr); err == nil {
-			domains = append(domains, arr...)
-		} else {
-			var s string
-			if err := json.Unmarshal(bypassRoutes, &s); err == nil {
-				for _, d := range strings.Split(s, "\n") {
-					if d = strings.TrimSpace(d); d != "" {
-						domains = append(domains, d)
-					}
-				}
-			}
-		}
-	}
-	return domains, nil
 }
 
 func SplitDomains(raw string) []string {
@@ -434,25 +491,13 @@ func ReloadSplitRoutes(mode, blRaw, daemonProfile, newFile string) (string, erro
 
 	switch mode {
 	case "socks":
-		wr := activeWireproxy.Load()
-		if wr == nil {
-			return "", fmt.Errorf("no active SOCKS5 runner for profile %q", profile)
-		}
-		bypassIPs, _, _ := ResolveDomainIPs(domains)
-		wr.SetBypass(domains, bypassIPs)
-
-		var kernelRoutes []string
-		if IsKernelInterfaceActive() || RawIfaceActive() {
-		ClearKernelBypassRoutes()
-			gw4, gw6 := DefaultGateways()
-			kernelRoutes = AddKernelBypassRoutes(domains, gw4, gw6)
-		}
-		_ = config.WriteSplitCfg(profile, blRaw, newFile, domains, kernelRoutes)
-		return fmt.Sprintf("socks: bypass list updated (%d domains)", len(domains)), nil
+		// Socks-mode bypass is applied by the connect daemon's SOCKS5
+		// frontend (see internal/connect); kernel profiles never call this.
+		return "", fmt.Errorf("socks: bypass reload handled by connect frontend for profile %q", profile)
 
 	case "tun", "raw":
 		ClearKernelBypassRoutes()
-		gw4, gw6 := DefaultGateways()
+		gw4, gw6 := DefaultGatewayRoutes()
 		routes := AddKernelBypassRoutes(domains, gw4, gw6)
 		_ = config.WriteSplitCfg(profile, blRaw, newFile, domains, routes)
 		return fmt.Sprintf("%s: bypass routes updated (%d domains, %d routes)", mode, len(domains), len(routes)), nil
@@ -462,31 +507,11 @@ func ReloadSplitRoutes(mode, blRaw, daemonProfile, newFile string) (string, erro
 	}
 }
 
-// activeWireproxy is set by the connect daemon when running in socks mode.
-var activeWireproxy atomicPointer[*corewireproxy.WireproxyRunner]
-
 // SplitRoutes returns the currently tracked bypass route CIDRs.
 func SplitRoutes() []string {
 	splitRoutesMu.Lock()
 	defer splitRoutesMu.Unlock()
 	return append([]string(nil), splitRoutes...)
-}
-
-type atomicPointer[T any] struct {
-	mu sync.RWMutex
-	v  T
-}
-
-func (p *atomicPointer[T]) Load() T {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.v
-}
-
-func (p *atomicPointer[T]) Store(v T) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.v = v
 }
 
 // FetchActiveSocksBypassDomains queries running socks daemons for bypass domains.
@@ -591,9 +616,14 @@ func TestWGConnectivity() error {
 
 // ProfileDetail describes a running daemon profile.
 type ProfileDetail struct {
-	Mode    string
-	SocksPort int
-	PID     int
+	Mode             string
+	SocksPort        int
+	PID              int
+	BlackList        string
+	BlackListFile    string
+	BlackListMtime   int64
+	BlackListDomains []string
+	SplitRoutes      []string
 }
 
 // GetRunningProfileDetails returns running daemon profiles (exported).
@@ -642,6 +672,12 @@ func getRunningProfileDetails() map[string]*ProfileDetail {
 				PID:       pid,
 			}
 		}
+		bl, blFile, splitRoutes, blMtime, applied := config.ReadSplitCfgFull(profile)
+		running[profile].BlackList = bl
+		running[profile].BlackListFile = blFile
+		running[profile].SplitRoutes = splitRoutes
+		running[profile].BlackListMtime = blMtime
+		running[profile].BlackListDomains = applied
 	}
 	return running
 }

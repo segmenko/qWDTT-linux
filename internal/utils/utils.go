@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"golang.org/x/net/idna"
 )
 
 // ExpandPath expands environment variables and ~ in a path.
@@ -38,6 +40,42 @@ var translitTable = map[rune]string{
 	'У': "U", 'Ф': "F", 'Х': "Kh", 'Ц': "Ts", 'Ч': "Ch",
 	'Ш': "Sh", 'Щ': "Shch", 'Ъ': "", 'Ы': "Y", 'Ь': "",
 	'Э': "E", 'Ю': "Yu", 'Я': "Ya",
+}
+
+// NormalizePath expands ~/$VAR, resolves to an absolute path, and cleans it.
+// Empty string stays empty.
+func NormalizePath(p string) string {
+	if p == "" {
+		return ""
+	}
+	expanded, err := ExpandPath(p)
+	if err != nil || expanded == "" {
+		expanded = p
+	}
+	if abs, err := filepath.Abs(expanded); err == nil {
+		expanded = abs
+	}
+	return filepath.Clean(expanded)
+}
+
+// DisplayDomain returns the Unicode form of an IDN domain (xn--...) for
+// human-readable output. Non-IDN domains are returned unchanged; on error
+// the original domain is returned so listings never break. Files keep their
+// punycode form, since DNS resolvers require the ascii (xn--) variant.
+func DisplayDomain(d string) string {
+	if !strings.Contains(d, "xn--") {
+		return d
+	}
+	if u, err := idna.ToUnicode(d); err == nil && u != "" {
+		return u
+	}
+	return d
+}
+
+// DomainKey returns a normalized, case-insensitive key for comparing domains:
+// punycode is decoded, Cyrillic is transliterated, and the result is lowercased.
+func DomainKey(d string) string {
+	return strings.ToLower(TransliterateCyrillic(DisplayDomain(d)))
 }
 
 func TransliterateCyrillic(s string) string {

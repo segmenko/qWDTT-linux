@@ -64,6 +64,35 @@ func (r *Router) Resolve(host string) (upstream string, matched bool) {
 	return "tun", false
 }
 
+// NormalizeDomainPattern canonicalizes a bypass pattern for suffix matching:
+// lowercased, trailing dot and a leading "*." removed.
+func NormalizeDomainPattern(p string) string {
+	p = strings.ToLower(strings.TrimSpace(p))
+	p = strings.TrimSuffix(p, ".")
+	p = strings.TrimPrefix(p, "*.")
+	return p
+}
+
+// DomainMatches reports whether host matches any pattern by exact name or as
+// a subdomain (any depth, label-boundary aware). Patterns are normalized with
+// NormalizeDomainPattern; host is lowercased with trailing dot stripped.
+func DomainMatches(patterns []string, host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "" {
+		return false
+	}
+	for _, p := range patterns {
+		np := NormalizeDomainPattern(p)
+		if np == "" {
+			continue
+		}
+		if h == np || strings.HasSuffix(h, "."+np) {
+			return true
+		}
+	}
+	return false
+}
+
 // SnapshotDomains returns a copy of bypass domains.
 func (r *Router) SnapshotDomains() []string {
 	r.mu.RLock()

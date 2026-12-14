@@ -15,7 +15,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/qwdtt/qwdtt/internal/captcha"
 	"github.com/qwdtt/qwdtt/internal/config"
 	"github.com/qwdtt/qwdtt/internal/connect"
 	coreraw "github.com/qwdtt/qwdtt/internal/core/raw"
@@ -26,57 +25,6 @@ import (
 	"github.com/qwdtt/qwdtt/internal/utils"
 	"github.com/qwdtt/qwdtt/internal/wireguard"
 )
-
-var usageTail = `
-Profile Management:
-  add <name> <url>           Add or renew a profile (wdtt:// or qwdtt://config?)
-  edit <name1> [name2] ...   Edit existing profiles (-peer, -password, -hashes, -device-id, -listen, -priority, -workers, -groups)
-  remove <name1> [name2] ... Remove profiles (alias: rm)
-  move <old> <new>           Rename a profile (alias: mv)
-  list [<group> ...] [flags] Show profiles (alias: ls)
-  show <name1> [name2] ...   Show profile details (alias: sh)
-  share <name> [-qwdtt|-q]   Show profile share link and QR code
-  enable <name1> [name2] ... Enable profiles (alias: en)
-  disable <name1> [name2] ... Disable profiles (alias: dis)
-  import <file>              Import profiles from JSON or ZIP (-dry-run)
-
-Subscription:
-  subscription <add|remove|show|move|update>  Manage subscriptions (alias: sub)
-
-Connection:
-  connect [profile] [flags]  Connect to VPN (alias: con)
-  disconnect [profile] [--all]  Disconnect (alias: discon)
-  switch                     Switch to next profile (alias: sw)
-  log [profile] [-n N] [-f]  Show daemon log (alias: lg)
-  debug                      Debug info (alias: deb)
-  test [profile...] [flags]  Test profile connectivity
-
-Device ID:
-  device-id [id]             Show or set Device ID (alias: id)
-  regenerate-id              Generate a new Device ID
-
-Bypass Routes:
-  bl <list|add|remove|find|init|load|unload> ...
-
-General:
-  version                    Show version
-  help                       Show this message
-
-Connect Flags:
-  -workers N, -mtu N, -hashes H1,H2, -dns RESOLVER
-  -captcha MODE (auto|rjs|wv), -auto-switch|--auto-switch, -timeout N, -toggle|--toggle
-  -mode tun|socks|raw
-  -socks-port PORT, -socks-user USER, -socks-password PASS
-  -pub|--public, -listen ADDR, -raw-port PORT, -transport udp|tcp
-  -log, -bl DOMAINS, -bl-file PATH
-  -notls, -obfs MODE (audio|video|unified), -go-client-binary PATH
-  -vk-auth MODE (anonymous|account|teams), -vk-anon-path MODE (vkcalls|legacy)
-  -vk-creds-file PATH, -teams-cache PATH
-`
-
-var fullUsage = `qWDTT-linux v%s - VPN client via TURN servers
-
-Usage:  qwdtt [OPTIONS] COMMAND` + usageTail
 
 // Profile command implementations
 
@@ -1264,6 +1212,32 @@ func cmdConnect(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
+// savedSplitRoutesFor collects persisted bypass-route CIDRs for the target
+// profile (and, for an autoswitch disconnect, its current sub-profile) from
+// the split-cfg state files, so the caller can clean up orphaned routes that
+// a dead daemon (e.g. after SIGKILL) could not remove itself.
+func savedSplitRoutesFor(profileName string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	collect := func(p string) {
+		if p == "" {
+			return
+		}
+		_, _, routes, _, _ := config.ReadSplitCfgFull(p)
+		for _, r := range routes {
+			if !seen[r] {
+				seen[r] = true
+				out = append(out, r)
+			}
+		}
+	}
+	collect(profileName)
+	if profileName == "autoswitch" {
+		collect(config.GetAutoswitchCurrentProfile())
+	}
+	return out
+}
+
 func cmdDisconnect(args []string, stdout, stderr io.Writer) error {
 	var profileName string
 	all := false
@@ -1356,12 +1330,21 @@ func cmdDisconnect(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("профиль '%s' не запущен", profileName)
 	}
 
+	// Read persisted bypass routes BEFORE killing/removing state, for the
+	// orphaned-route fallback cleanup below.
+	savedRoutes := savedSplitRoutesFor(profileName)
+
 	if !daemon.KillByPidFile(profileName) {
 		fmt.Printf("[*] Pid файл не найден, fallback на pgrep...\n")
 		daemon.KillByPgrep(profileName)
 	}
 
 	config.RemoveSplitCfg(profileName)
+	if profileName == "autoswitch" {
+		if cur := config.GetAutoswitchCurrentProfile(); cur != "" && cur != profileName {
+			config.RemoveSplitCfg(cur)
+		}
+	}
 
 	if config.GetActiveProfile() == profileName {
 		// Демон уже завершён — выполняем fallback kernel-cleanup для обоих
@@ -1372,6 +1355,17 @@ func cmdDisconnect(args []string, stdout, stderr io.Writer) error {
 		}
 		coreraw.TeardownRawTUN()
 		config.ClearActiveProfile()
+	}
+
+	// Fallback: remove any orphaned bypass routes that the daemon could not
+	// clean up (e.g. after SIGKILL). Graceful daemon teardown already removed
+	// them, so RouteDel on missing routes is a no-op here.
+	if len(savedRoutes) > 0 {
+		if err := wireguard.ClearBypassRoutes(savedRoutes); err != nil {
+			fmt.Fprintf(stdout, "[WARNING] Не удалось очистить некоторые bypass-маршруты: %v\n", err)
+		} else {
+			fmt.Fprintf(stdout, "[OK] Bypass-маршруты очищены (%d CIDR)\n", len(savedRoutes))
+		}
 	}
 
 	// Уведомление об отключении отправляет сам демон при обработке stopCh
@@ -1410,8 +1404,15 @@ func cmdDebug(args []string, stdout, stderr io.Writer) error {
 	details := wireguard.GetRunningProfileDetails()
 	if len(details) > 0 {
 		fmt.Fprintln(stdout, "  Running daemons:")
-		for name, d := range details {
+		names := make([]string, 0, len(details))
+		for name := range details {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			d := details[name]
 			fmt.Fprintf(stdout, "    %s (PID: %d, mode: %s)\n", name, d.PID, d.Mode)
+			printBlackList(d, name, stdout)
 		}
 	} else {
 		fmt.Fprintln(stdout, "  No running daemons")
@@ -1669,415 +1670,6 @@ func cmdImport(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
-func cmdBl(args []string, stdout, stderr io.Writer) error {
-	if len(args) < 1 {
-		return errors.New("usage: qwdtt bl <list|add|remove|find|init|load|unload> ...")
-	}
-
-	// Separate flags from positional args (flags can appear after subcommand).
-	flagArgs, positionals := splitFlagsAndArgsBl(args[1:])
-
-	blFile := ""
-	profile := ""
-	reload := false
-	assumeYes := false
-
-	i := 0
-	for i < len(flagArgs) {
-		arg := flagArgs[i]
-		// Match flags by trimmed name, so both -flag and --flag are accepted.
-		switch strings.TrimLeft(arg, "-") {
-		case "file", "f":
-			i++
-			if i >= len(flagArgs) {
-				return errors.New("-file requires a value")
-			}
-			blFile = flagArgs[i]
-		case "profile", "p":
-			i++
-			if i >= len(flagArgs) {
-				return errors.New("-profile requires a value")
-			}
-			profile = flagArgs[i]
-		case "reload", "r":
-			reload = true
-		case "y", "yes":
-			assumeYes = true
-		default:
-			return fmt.Errorf("unknown bl flag: %s", arg)
-		}
-		i++
-	}
-
-	subcmd := args[0]
-	switch args[0] {
-	case "list":
-		return blList(blFile, profile, stdout)
-	case "add":
-		return blAdd(positionals, blFile, profile, reload, assumeYes, stdout, stderr)
-	case "remove", "rm":
-		return blRemove(positionals, blFile, profile, reload, assumeYes, stdout, stderr)
-	case "find":
-		return blFind(positionals, blFile, profile, stdout)
-	case "init":
-		return blInit(positionals, blFile, stdout)
-	case "load":
-		return blLoad(positionals, blFile, profile, stdout, stderr)
-	case "unload":
-		return blUnload(profile, blFile, assumeYes, stdout, stderr)
-	default:
-		return fmt.Errorf("unknown bl command: %s", subcmd)
-	}
-}
-
-// blFilePath returns the default bypass-routes file path.
-func blDefaultFilePath() string {
-	return filepath.Join(daemon.PidFilesDir(), "qwdtt_bl.json")
-}
-
-// blResolveFile resolves the bl-file path: -file flag, or default.
-func blResolveFile(blFile string) string {
-	if blFile != "" {
-		expanded, err := utils.ExpandPath(blFile)
-		if err == nil && expanded != "" {
-			return expanded
-		}
-		return blFile
-	}
-	return blDefaultFilePath()
-}
-
-// blResolveProfile resolves the target profile: -profile flag, or auto-detect running.
-func blResolveProfile(targetProfile string) (string, error) {
-	if targetProfile != "" {
-		return targetProfile, nil
-	}
-	for _, name := range profile.ListAllProfileNames() {
-		if daemon.IsDaemonRunning(name) {
-			return name, nil
-		}
-	}
-	return "", errors.New("не удалось автоматически определить профиль; укажите -profile")
-}
-
-// blFileData represents the bypass-routes JSON file.
-type blFileData struct {
-	BypassRoutes []string `json:"bypassRoutes"`
-}
-
-// blReadDomains reads domains from the bl-file.
-func blReadDomains(path string) ([]string, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	var d blFileData
-	if err := json.Unmarshal(data, &d); err != nil {
-		return nil, err
-	}
-	return d.BypassRoutes, nil
-}
-
-// blWriteDomains writes domains to the bl-file.
-func blWriteDomains(path string, domains []string) error {
-	data, err := json.MarshalIndent(blFileData{BypassRoutes: domains}, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(path, data, 0o644)
-}
-
-// blList prints domains from the bl-file or split-cfg.
-func blList(blFile, profile string, stdout io.Writer) error {
-	path := blResolveFile(blFile)
-	domains, err := blReadDomains(path)
-	if err != nil {
-		return err
-	}
-	if len(domains) == 0 {
-		if profile == "" {
-			profile, _ = blResolveProfile("")
-		}
-		if profile != "" {
-			_, blFileFromCfg, _, _, appliedDomains := config.ReadSplitCfgFull(profile)
-			if blFileFromCfg != "" {
-				domains2, err2 := blReadDomains(blFileFromCfg)
-				if err2 == nil && len(domains2) > 0 {
-					domains = domains2
-					path = blFileFromCfg
-				}
-			}
-			if len(domains) == 0 && len(appliedDomains) > 0 {
-				domains = appliedDomains
-			}
-		}
-	}
-	if len(domains) == 0 {
-		fmt.Println("Bypass-route домены не найдены")
-		return nil
-	}
-	fmt.Printf("Bypass-route домены (%s):\n", path)
-	for _, d := range domains {
-		fmt.Println(d)
-	}
-	return nil
-}
-
-// blAdd adds domains to the bl-file.
-func blAdd(domains []string, blFile, profile string, reload, assumeYes bool, stdout, stderr io.Writer) error {
-	if len(domains) == 0 {
-		return errors.New("bl add: укажите домены")
-	}
-	path := blResolveFile(blFile)
-	existing, err := blReadDomains(path)
-	if err != nil {
-		return err
-	}
-	if existing == nil {
-		existing = []string{}
-	}
-	existingSet := make(map[string]bool)
-	for _, d := range existing {
-		existingSet[d] = true
-	}
-	added := 0
-	for _, d := range domains {
-		if !existingSet[d] {
-			existing = append(existing, d)
-			existingSet[d] = true
-			added++
-		}
-	}
-	if err := blWriteDomains(path, existing); err != nil {
-		return err
-	}
-	fmt.Fprintf(stdout, "[OK] Добавлено %d доменов в %s\n", added, path)
-	if reload {
-		prof, err := blResolveProfile(profile)
-		if err != nil {
-			return err
-		}
-		sockPath := daemon.SocketPath(prof)
-		absPath, err := filepath.Abs(path)
-		if err != nil {
-			absPath = path
-		}
-		if err := captcha.WaitForSocket(sockPath, 5*time.Second); err != nil {
-			return fmt.Errorf("сокет демона не доступен: %w", err)
-		}
-		reply, err := captcha.SendBlReload(sockPath, absPath)
-		if err != nil {
-			return fmt.Errorf("bl reload: %w", err)
-		}
-		fmt.Fprintln(stdout, reply)
-	}
-	return nil
-}
-
-// blRemove removes domains from the bl-file.
-func blRemove(domains []string, blFile, profile string, reload, assumeYes bool, stdout, stderr io.Writer) error {
-	if len(domains) == 0 {
-		return errors.New("bl remove: укажите домены")
-	}
-	path := blResolveFile(blFile)
-	existing, err := blReadDomains(path)
-	if err != nil {
-		return err
-	}
-	if existing == nil {
-		fmt.Println("Bypass-route файл пуст")
-		return nil
-	}
-	removeSet := make(map[string]bool)
-	for _, d := range domains {
-		removeSet[d] = true
-	}
-	var kept []string
-	removed := 0
-	for _, d := range existing {
-		if removeSet[d] {
-			removed++
-		} else {
-			kept = append(kept, d)
-		}
-	}
-	if removed == 0 {
-		fmt.Println("Домены не найдены в файле")
-		return nil
-	}
-	if !assumeYes {
-		fmt.Printf("Удалить %d доменов из %s? (y/N): ", removed, path)
-		var resp string
-		fmt.Scanln(&resp)
-		if strings.ToLower(strings.TrimSpace(resp)) != "y" && strings.ToLower(strings.TrimSpace(resp)) != "yes" {
-			fmt.Println("Отменено")
-			return nil
-		}
-	}
-	if err := blWriteDomains(path, kept); err != nil {
-		return err
-	}
-	fmt.Fprintf(stdout, "[OK] Удалено %d доменов из %s\n", removed, path)
-	if reload {
-		prof, err := blResolveProfile(profile)
-		if err != nil {
-			return err
-		}
-		sockPath := daemon.SocketPath(prof)
-		absPath, err := filepath.Abs(path)
-		if err != nil {
-			absPath = path
-		}
-		if err := captcha.WaitForSocket(sockPath, 5*time.Second); err != nil {
-			return fmt.Errorf("сокет демона не доступен: %w", err)
-		}
-		reply, err := captcha.SendBlReload(sockPath, absPath)
-		if err != nil {
-			return fmt.Errorf("bl reload: %w", err)
-		}
-		fmt.Fprintln(stdout, reply)
-	}
-	return nil
-}
-
-// blFind checks if domains exist in the bl-file.
-func blFind(domains []string, blFile, profile string, stdout io.Writer) error {
-	if len(domains) == 0 {
-		return errors.New("bl find: укажите домены")
-	}
-	path := blResolveFile(blFile)
-	existing, err := blReadDomains(path)
-	if err != nil {
-		return err
-	}
-	if existing == nil {
-		existing = []string{}
-	}
-	existingSet := make(map[string]bool)
-	for _, d := range existing {
-		existingSet[d] = true
-	}
-	found := false
-	for _, d := range domains {
-		if existingSet[d] {
-			fmt.Printf("[OK] %s найден в %s\n", d, path)
-			found = true
-		} else {
-			fmt.Printf("[ ] %s не найден в %s\n", d, path)
-		}
-	}
-	if !found {
-		fmt.Println("Ни один из запрошенных доменов не найден")
-	}
-	return nil
-}
-
-// blInit creates a new bypass-routes file.
-func blInit(positionals []string, blFile string, stdout io.Writer) error {
-	path := blResolveFile(blFile)
-	if len(positionals) > 0 {
-		path = positionals[0]
-		expanded, err := utils.ExpandPath(path)
-		if err == nil && expanded != "" {
-			path = expanded
-		}
-	}
-	if _, err := os.Stat(path); err == nil {
-		return fmt.Errorf("файл %s уже существует", path)
-	}
-	if err := blWriteDomains(path, []string{}); err != nil {
-		return err
-	}
-	fmt.Fprintf(stdout, "[OK] Создан файл обхода: %s\n", path)
-	return nil
-}
-
-// blLoad hot-reloads the bl-file for a running daemon.
-func blLoad(positionals []string, blFile, profile string, stdout, stderr io.Writer) error {
-	if len(positionals) < 1 {
-		return errors.New("bl load: укажите путь к bl-file")
-	}
-	path := positionals[0]
-	expanded, err := utils.ExpandPath(path)
-	if err == nil && expanded != "" {
-		path = expanded
-	}
-	if _, err := os.Stat(path); err != nil {
-		return fmt.Errorf("файл %s не найден: %w", path, err)
-	}
-	prof, err := blResolveProfile(profile)
-	if err != nil {
-		return err
-	}
-	sockPath := daemon.SocketPath(prof)
-	if err := captcha.WaitForSocket(sockPath, 5*time.Second); err != nil {
-		return fmt.Errorf("сокет демона не доступен: %w", err)
-	}
-	absPath, err := filepath.Abs(path)
-	if err != nil {
-		absPath = path
-	}
-	reply, err := captcha.SendBlReload(sockPath, absPath)
-	if err != nil {
-		return fmt.Errorf("bl reload: %w", err)
-	}
-	fmt.Fprintln(stdout, reply)
-	return nil
-}
-
-// blUnload drops file-based domains, keeping only inline -bl domains.
-func blUnload(profile, blFile string, assumeYes bool, stdout, stderr io.Writer) error {
-	prof, err := blResolveProfile(profile)
-	if err != nil {
-		return err
-	}
-	_, blFileFromCfg, _, _, _ := config.ReadSplitCfgFull(prof)
-	if blFileFromCfg == "" && !assumeYes {
-		fmt.Printf("Профиль '%s' не имеет bl-file. Продолжить? (y/N): ", prof)
-		var resp string
-		fmt.Scanln(&resp)
-		if strings.ToLower(strings.TrimSpace(resp)) != "y" && strings.ToLower(strings.TrimSpace(resp)) != "yes" {
-			fmt.Println("Отменено")
-			return nil
-		}
-	}
-	if err := config.WriteSplitCfg(prof, "", "", nil, nil); err != nil {
-		return err
-	}
-	fmt.Fprintf(stdout, "[OK] Разгрузка bl-file для профиля '%s'\n", prof)
-	if blFile != "" {
-		fmt.Fprintf(stdout, "Оставлены только inline домены: %s\n", blFile)
-	}
-	return nil
-}
-
-// splitFlagsAndArgsBl separates bl flags from positional arguments.
-func splitFlagsAndArgsBl(args []string) ([]string, []string) {
-	var flagArgs []string
-	var positionals []string
-	for i := 0; i < len(args); i++ {
-		if strings.HasPrefix(args[i], "-") && args[i] != "-" {
-			flagArgs = append(flagArgs, args[i])
-			name := strings.TrimLeft(args[i], "-")
-			if name == "file" || name == "f" || name == "profile" || name == "p" {
-				if i+1 < len(args) {
-					flagArgs = append(flagArgs, args[i+1])
-					i++
-				}
-			}
-		} else {
-			positionals = append(positionals, args[i])
-		}
-	}
-	return flagArgs, positionals
-}
-
 func cmdSubscription(args []string, stdout, stderr io.Writer) error {
 	if len(args) < 1 {
 		return errors.New("usage: qwdtt subscription <add|remove|show|move|update> ...")
@@ -2315,6 +1907,6 @@ func cmdSubscription(args []string, stdout, stderr io.Writer) error {
 		}
 		return nil
 	default:
-		return fmt.Errorf("subscription %s: не реализован в новой структуре cmd/qwdtt. Используйте Legacy-бинарник (go build .) или дождитесь полного переноса", args[0])
+		return fmt.Errorf("неизвестная подкоманда '%s'\nИспользуйте: qwdtt subscription help", args[0])
 	}
 }

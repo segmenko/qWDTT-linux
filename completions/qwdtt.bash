@@ -203,7 +203,7 @@ _qwdtt_completions() {
             ;;
          bl)
              if [[ $COMP_CWORD -eq 2 && $cur != -* ]]; then
-                  COMPREPLY=( $(compgen -W "init add list ls remove rm find fd load unload" -- "$cur") )
+                  COMPREPLY=( $(compgen -W "init add list ls remove rm find fd load unload help" -- "$cur") )
               elif [[ $prev == "-file" || $prev == "--file" || $prev == "-f" || $prev == "--f" ]]; then
                   local IFS=$'\n'
                   COMPREPLY=( $(compgen -f -- "$cur") $(compgen -d -- "$cur") )
@@ -224,7 +224,7 @@ _qwdtt_completions() {
             ;;
         subscription|sub)
             if [[ $COMP_CWORD -eq 2 && $cur != -* ]]; then
-                COMPREPLY=( $(compgen -W "add remove rm show sh move mv update upd" -- "$cur") )
+                COMPREPLY=( $(compgen -W "add remove rm show sh move mv update upd help" -- "$cur") )
             elif [[ $COMP_CWORD -eq 3 && $cur != -* ]]; then
                 case "${COMP_WORDS[2]}" in
                     add)

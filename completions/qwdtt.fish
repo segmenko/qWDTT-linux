@@ -127,6 +127,7 @@ complete -c qwdtt -n "__qwdtt_seen_command bl; and test (count (commandline -opc
 complete -c qwdtt -n "__qwdtt_seen_command bl; and test (count (commandline -opc)) -eq 2" -f -a init -d "Create new bypass routes file"
 complete -c qwdtt -n "__qwdtt_seen_command bl; and test (count (commandline -opc)) -eq 2" -f -a load -d "Hot-reload bl-file for running connection"
 complete -c qwdtt -n "__qwdtt_seen_command bl; and test (count (commandline -opc)) -eq 2" -f -a unload -d "Hot-reload keeping inline -bl domains only"
+complete -c qwdtt -n "__qwdtt_seen_command bl; and test (count (commandline -opc)) -eq 2" -f -a help -d "Show bl help"
 complete -c qwdtt -n __fish_use_subcommand -a device-id -d "Show/set Device ID"
 complete -c qwdtt -n __fish_use_subcommand -a regenerate-id -d "Regenerate Device ID"
 complete -c qwdtt -n __fish_use_subcommand -a log -d "Show daemon log file"
@@ -249,7 +250,7 @@ complete -c qwdtt -n "__qwdtt_seen_command test" -f -s transport -l transport -d
 complete -c qwdtt -n "__qwdtt_seen_command test" -f -s delay -l delay -d "Pause between profiles in seconds"
 
 # subscription (sub) subcommands
-complete -c qwdtt -n "__qwdtt_seen_command subscription sub; and test (count (commandline -opc)) -eq 2" -f -a "add remove rm show sh move mv update upd" -d "subscription subcommand"
+complete -c qwdtt -n "__qwdtt_seen_command subscription sub; and test (count (commandline -opc)) -eq 2" -f -a "add remove rm show sh move mv update upd help" -d "subscription subcommand"
 complete -c qwdtt -n "__qwdtt_seen_command subscription sub; and test (count (commandline -opc)) -ge 3; and test (commandline -opc)[3] = add" -f -a "(__fish_complete_path)" -d "Subscription URL"
 complete -c qwdtt -n "__qwdtt_seen_command subscription sub; and test (count (commandline -opc)) -ge 3" -a "(__qwdtt_subscriptions)" -d "Subscription name"
 complete -c qwdtt -n "__qwdtt_seen_command subscription sub" -s y -l y -s yes -l yes -d "Skip confirmation prompt"

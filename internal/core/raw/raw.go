@@ -87,8 +87,23 @@ func SetupRawTUN(name, addr string, mtu int) error {
 	} else {
 		mask = net.CIDRMask(128, 128)
 	}
+	// Интерфейс мог остаться от предыдущего нечисто остановленного демона:
+	// адрес с тем же IP оставляем, прочие адреса на нашем TUN сносим, чтобы
+	// AddrAdd ниже не падал на EEXIST.
+	family := unix.AF_INET
+	if ip.To4() == nil {
+		family = unix.AF_INET6
+	}
+	if existing, lerr := netlink.AddrList(link, family); lerr == nil {
+		for _, a := range existing {
+			if a.IPNet != nil && !a.IPNet.IP.Equal(ip) {
+				addr := a
+				_ = netlink.AddrDel(link, &addr)
+			}
+		}
+	}
 	ipnet := &net.IPNet{IP: ip, Mask: mask}
-	if err := netlink.AddrAdd(link, &netlink.Addr{IPNet: ipnet}); err != nil {
+	if err := netlink.AddrAdd(link, &netlink.Addr{IPNet: ipnet}); err != nil && !os.IsExist(err) {
 		return fmt.Errorf("addr add %s: %w", addr, err)
 	}
 
