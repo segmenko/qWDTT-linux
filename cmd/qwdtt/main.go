@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"sort"
+	"strings"
 
 	"github.com/qwdtt/qwdtt/internal/config"
 	"github.com/qwdtt/qwdtt/internal/daemon"
@@ -14,11 +15,6 @@ import (
 )
 
 const version = "1.5.1"
-
-var usage = `qWDTT-linux v%s - VPN client via VK TURN servers
-
-Usage:  qwdtt [OPTIONS] COMMAND
-` + usageTail
 
 func main() {
 	// Self-reexec: act as the embedded go_client child process.
@@ -36,17 +32,33 @@ func main() {
 
 func run(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		_, err := fmt.Fprintf(stderr, usage, version)
+		_, err := fmt.Fprint(stderr, usage)
 		return err
 	}
 
 	switch args[0] {
 	case "help", "-h", "--help":
-		_, err := fmt.Fprintf(stdout, usage, version)
+		if len(args) == 1 || isHelpArg(args[1]) {
+			_, err := fmt.Fprint(stdout, usage)
+			return err
+		}
+		cmd, sub, ok := lookupHelp(args[1], args[2:])
+		if !ok {
+			return fmt.Errorf("Unknown command: %s\n%s", args[1], strings.TrimRight(usage, "\n"))
+		}
+		_, err := fmt.Fprint(stdout, renderHelp(cmd, sub))
 		return err
 	case "version", "--version":
 		_, err := fmt.Fprintf(stdout, "qWDTT-linux v%s\n", version)
 		return err
+	}
+
+	if cmd, sub, ok := helpTarget(args); ok {
+		_, err := fmt.Fprint(stdout, renderHelp(cmd, sub))
+		return err
+	}
+
+	switch args[0] {
 	case "add":
 		return cmdAdd(args[1:], stdout)
 	case "edit":
@@ -152,6 +164,6 @@ func run(args []string, stdout, stderr io.Writer) error {
 		}
 		return nil
 	default:
-		return fmt.Errorf("Unknown command: %s\n%s", args[0], usage)
+		return fmt.Errorf("Unknown command: %s\n%s", args[0], strings.TrimRight(usage, "\n"))
 	}
 }

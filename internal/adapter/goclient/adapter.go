@@ -21,8 +21,10 @@ import (
 	"golang.zx2c4.com/wireguard/wgctrl"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 
-	gocore "github.com/qwdtt/qwdtt/internal/goclient"
 	"github.com/qwdtt/qwdtt/internal/core/raw"
+	"github.com/qwdtt/qwdtt/internal/daemon"
+	gocore "github.com/qwdtt/qwdtt/internal/goclient"
+	"github.com/qwdtt/qwdtt/internal/wireguard"
 )
 
 // Adapter manages a go_client subprocess and translates its protocol
@@ -83,6 +85,18 @@ func NewAdapter(binaryPath string, args []string, env []string) *Adapter {
 	}
 }
 
+// childWorkDir returns the daemon runtime directory as the child core's
+// working directory. The daemon itself runs with WorkDir "/", so inheriting
+// the parent cwd would make the child's relative-path writes (wg-turn.conf,
+// vk_profile.json) target "/" and fail with permission denied.
+func childWorkDir() string {
+	dir := daemon.PidFilesDir()
+	if st, err := os.Stat(dir); err == nil && st.IsDir() {
+		return dir
+	}
+	return ""
+}
+
 // Start launches the go_client subprocess and begins protocol forwarding.
 // When binaryPath is empty, the qwdtt binary reexecs itself in go_client
 // child mode (single-binary mode).
@@ -108,6 +122,7 @@ func (a *Adapter) Start() error {
 	// SIGKILL, крэш, OOM — go_client-подпроцесс будет убит ядром и не
 	// останется сиротой с живыми воркерами/UDP-сокетами/TUN fd.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	cmd.Dir = childWorkDir()
 	if len(a.env) > 0 {
 		cmd.Env = a.env
 	}
@@ -636,6 +651,7 @@ func (a *Adapter) ApplyWireGuardConfig(conf string, turnIPs []string, bypassDoma
 
 	// Apply TURN IP bypass routes: next-hop'ы снимаем ДО туннельных маршрутов
 	hops := probeNextHops(turnIPs)
+	gw4, gw6 := wireguard.DefaultGatewayRoutes()
 
 	// Full tunnel routes
 	for _, cidr := range []string{"0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"} {
@@ -651,7 +667,7 @@ func (a *Adapter) ApplyWireGuardConfig(conf string, turnIPs []string, bypassDoma
 	// Bypass ставим ПОСЛЕ туннельных маршрутов (более специфичный /32
 	// выигрывает у 0/1), но с next-hop, снятым до них.
 	a.ApplyTurnIPsBypass(turnIPs, hops)
-	AddKernelBypassRoutes(bypassDomains)
+	AddKernelBypassRoutes(bypassDomains, gw4, gw6)
 
 	a.wgConfigured = true
 	log.Printf("[ADAPTER] WireGuard interface %s up, IP=%s, MTU=%s", a.wgIface, addr, mtu)
@@ -687,6 +703,7 @@ func (a *Adapter) ApplyRawTUNConfig(ip, dnsCSV string, mtu int, turnIPs []string
 		}
 	}
 	hops := probeNextHops(bypassIPs)
+	gw4, gw6 := wireguard.DefaultGatewayRoutes()
 
 	if err := raw.SetupRawTUN(raw.RawIfaceName, ip, mtu); err != nil {
 		tunFd.Close()
@@ -700,7 +717,7 @@ func (a *Adapter) ApplyRawTUNConfig(ip, dnsCSV string, mtu int, turnIPs []string
 	// Обход ставим ПОСЛЕ туннельных маршрутов (более специфичный /32
 	// выигрывает у 0/1), но с next-hop, снятым до них.
 	a.ApplyTurnIPsBypass(bypassIPs, hops)
-	AddKernelBypassRoutes(bypassDomains)
+	AddKernelBypassRoutes(bypassDomains, gw4, gw6)
 
 	// Test connectivity
 	time.Sleep(2 * time.Second)
@@ -726,6 +743,7 @@ func (a *Adapter) teardownWGLocked() error {
 		return nil
 	}
 	a.clearBypassRoutesLocked()
+	wireguard.ClearKernelBypassRoutes()
 	TeardownWG()
 	a.wgConfigured = false
 	return nil
@@ -740,6 +758,7 @@ func (a *Adapter) teardownRawLocked() {
 		a.rawTunFD = nil
 	}
 	a.clearBypassRoutesLocked()
+	wireguard.ClearKernelBypassRoutes()
 	raw.TeardownRawTUN()
 	a.rawConfigured = false
 }
@@ -977,12 +996,16 @@ func (a *Adapter) ApplyTurnIPsBypass(turnIPs []string, hops map[string]turnNextH
 	}
 }
 
-// AddKernelBypassRoutes logs bypass domains (domain-based bypass for the
-// adapter is handled by DNS resolution in the connect layer).
-func AddKernelBypassRoutes(domains []string) {
-	if len(domains) > 0 {
-		log.Printf("[ADAPTER] Bypass domains: %v", domains)
+// AddKernelBypassRoutes installs kernel bypass routes for the given domains
+// via the given default gateways (delegates to internal/wireguard, which
+// also tracks the added CIDRs for later clearing on reload/teardown).
+// Callers snapshot the gateways BEFORE installing tunnel routes.
+func AddKernelBypassRoutes(domains []string, gw4, gw6 wireguard.Gateway) {
+	if len(domains) == 0 {
+		return
 	}
+	routes := wireguard.AddKernelBypassRoutes(domains, gw4, gw6)
+	log.Printf("[ADAPTER] Bypass domains: %v -> %d routes", domains, len(routes))
 }
 
 // TestRawConnectivity pings external hosts through the raw TUN interface.

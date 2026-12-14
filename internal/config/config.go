@@ -97,14 +97,18 @@ func splitCfgPath(profile string) string {
 	return filepath.Join(daemon.PidFilesDir(), "qwdtt-"+profile+".bl")
 }
 
-func writeSplitCfg(profile string, bl, blFile string, appliedDomains []string, splitRoutes []string) error {
+func writeSplitCfg(profile string, bl, blFile string, appliedDomains []string, splitRoutes []string, mtimeOverride int64) error {
+	mtime := mtimeOverride
+	if mtime == 0 {
+		mtime = blFileMtime(blFile)
+	}
 	data, err := json.Marshal(struct {
 		BlackList        string   `json:"black_list"`
 		BlackListFile    string   `json:"black_list_file"`
 		BlackListMtime   int64    `json:"black_list_mtime"`
 		BlackListDomains []string `json:"black_list_domains,omitempty"`
 		SplitRoutes      []string `json:"split_routes"`
-	}{bl, blFile, blFileMtime(blFile), appliedDomains, splitRoutes})
+	}{bl, blFile, mtime, appliedDomains, splitRoutes})
 	if err != nil {
 		return err
 	}
@@ -113,7 +117,16 @@ func writeSplitCfg(profile string, bl, blFile string, appliedDomains []string, s
 
 // WriteSplitCfg is the exported version of writeSplitCfg.
 func WriteSplitCfg(profile string, bl, blFile string, appliedDomains []string, splitRoutes []string) error {
-	return writeSplitCfg(profile, bl, blFile, appliedDomains, splitRoutes)
+	return writeSplitCfg(profile, bl, blFile, appliedDomains, splitRoutes, 0)
+}
+
+// WriteSplitCfgPreserveMtime is like WriteSplitCfg but records the given
+// black_list_mtime instead of the bl-file's current mtime. Used when
+// rewriting split_routes (e.g. dynamic DNS routes) without claiming that
+// bl-file edits have been applied — pending-change detection compares the
+// file mtime against this recorded value.
+func WriteSplitCfgPreserveMtime(profile string, bl, blFile string, appliedDomains []string, splitRoutes []string, mtime int64) error {
+	return writeSplitCfg(profile, bl, blFile, appliedDomains, splitRoutes, mtime)
 }
 
 func blFileMtime(path string) int64 {
@@ -172,4 +185,11 @@ func stateFileMtime(profile string) int64 {
 		return fi.ModTime().UnixNano()
 	}
 	return 0
+}
+
+// StateFileMtime returns the modification time (UnixNano) of the state file
+// qwdtt-<profile>.bl, or 0 if it cannot be stat'd. Used as a fallback for
+// state files written by older binaries that did not record black_list_mtime.
+func StateFileMtime(profile string) int64 {
+	return stateFileMtime(profile)
 }

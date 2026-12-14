@@ -22,11 +22,13 @@ import (
 	"github.com/qwdtt/qwdtt/internal/captcha"
 	"github.com/qwdtt/qwdtt/internal/config"
 	coreconfig "github.com/qwdtt/qwdtt/internal/core/config"
+	corenet "github.com/qwdtt/qwdtt/internal/core/net"
 	coreraw "github.com/qwdtt/qwdtt/internal/core/raw"
 	"github.com/qwdtt/qwdtt/internal/daemon"
 	"github.com/qwdtt/qwdtt/internal/notify"
 	"github.com/qwdtt/qwdtt/internal/profile"
 	"github.com/qwdtt/qwdtt/internal/suspend"
+	"github.com/qwdtt/qwdtt/internal/utils"
 	"github.com/qwdtt/qwdtt/internal/wireguard"
 )
 
@@ -219,11 +221,23 @@ func Connect(params ConnectParams, stdout io.Writer) (*ConnectResult, error) {
 
 	checkTunRawCapabilities(params.Mode)
 
+	if params.BlackListFile != "" {
+		expanded, err := utils.ExpandPath(params.BlackListFile)
+		if err != nil {
+			return nil, err
+		}
+		if abs, err := filepath.Abs(expanded); err == nil {
+			params.BlackListFile = abs
+		} else {
+			params.BlackListFile = expanded
+		}
+	}
+
 	var splitCfg *wireguardSplitConfig
 	if params.BlackList != "" || params.BlackListFile != "" {
-		blDomains := splitDomains(params.BlackList)
+		blDomains := wireguard.SplitDomains(params.BlackList)
 		if params.BlackListFile != "" {
-			fileDomains, err := loadBypassRoutesFile(params.BlackListFile)
+			fileDomains, err := wireguard.LoadBypassRoutesFile(params.BlackListFile)
 			if err != nil {
 				return nil, fmt.Errorf("не удалось загрузить файл обхода: %w", err)
 			}
@@ -255,7 +269,7 @@ func Connect(params ConnectParams, stdout io.Writer) (*ConnectResult, error) {
 			termCh := make(chan os.Signal, 1)
 			signal.Notify(termCh, syscall.SIGINT, syscall.SIGTERM)
 			<-termCh
-			fmt.Fprintln(stdout, "\n[*] Остановка...")
+			fmt.Fprintln(stdout, "\n[*] Остановка лога...")
 			return &ConnectResult{Connected: false, Profile: daemonProfile, Mode: params.Mode}, nil
 		}
 
@@ -321,6 +335,7 @@ func Connect(params ConnectParams, stdout io.Writer) (*ConnectResult, error) {
 
 	cs := captcha.NewCaptchaSocket(dm.DaemonProfileName())
 	cs.SetStatus(params.Mode, params.SocksPort)
+	cs.SetBlReloadHandler(handleBlReloadConnect)
 	if err := cs.Start(); err != nil {
 		log.Printf("[WARNING] Не удалось запустить socket для капчи: %v", err)
 	}
@@ -484,6 +499,47 @@ type wireguardSplitConfig struct {
 	RawFile string
 }
 
+// rawTunOnce сериализует доставку TUN fd в go_client и применение
+// RAWCONF-конфига между event-driven путём (config_received) и
+// proactive-страховкой. go_client принимает fd ровно один раз:
+// recvTunFD закрывает listener после первого соединения, поэтому
+// вторая отправка всегда падает на закрытый сокет.
+type rawTunOnce struct {
+	mu        sync.Mutex
+	delivered bool
+	applied   bool
+}
+
+// sendOnce вызывает send не более одного раза при успехе; при ошибке
+// допускает повтор следующей стороной. Возвращает true, если отправка
+// выполнена именно этим вызывающим.
+func (r *rawTunOnce) sendOnce(send func() error) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.delivered {
+		return false, nil
+	}
+	if err := send(); err != nil {
+		return false, err
+	}
+	r.delivered = true
+	return true, nil
+}
+
+// applyOnce аналогично sendOnce применяет RAWCONF ровно один раз при успехе.
+func (r *rawTunOnce) applyOnce(apply func() error) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.applied {
+		return false, nil
+	}
+	if err := apply(); err != nil {
+		return false, err
+	}
+	r.applied = true
+	return true, nil
+}
+
 func tryConnectProfile(
 	profileName string,
 	workers, mtu int,
@@ -608,17 +664,87 @@ func tryConnectProfile(
 		cfg.VkAuthMode = vkAuthMode
 	}
 
+	var socksKernelRoutes []string
 	if mode == "socks" {
 		cfg.Listen = "127.0.0.1:0"
+		// Parent-side SOCKS5 frontend on the user-facing address/port;
+		// the goclient child serves SOCKS on an internal loopback port
+		// without auth and is dialed by the frontend for tunneled traffic.
+		userBind := "127.0.0.1"
 		if pubFlag {
-			cfg.SocksBindAddr = "0.0.0.0"
+			userBind = "0.0.0.0"
 		} else if socksListenAddr != "" {
-			cfg.SocksBindAddr = socksListenAddr
-		} else {
-			cfg.SocksBindAddr = "127.0.0.1"
+			userBind = socksListenAddr
 		}
+		internalPort, ferr := freeLoopbackPort()
+		if ferr != nil {
+			log.Printf("[ERROR] SOCKS frontend: %v", ferr)
+			if !skipActiveProfileClear {
+				config.ClearActiveProfile()
+			}
+			return false, false, autoSwitch
+		}
+		cfg.SocksPort = internalPort
+		cfg.SocksBindAddr = "127.0.0.1"
+		cfg.SocksUser = ""
+		cfg.SocksPass = ""
+
+		var feDomains []string
+		if splitCfg != nil {
+			feDomains = splitCfg.Domains
+		}
+		feIPv4, feIPv6, _ := wireguard.ResolveDomainIPs(feDomains)
+		feIPs := append(append([]string{}, feIPv4...), feIPv6...)
+		frontend, ferr := startSocksFrontend(userBind, socksPort, socksUser, socksPass, net.JoinHostPort("127.0.0.1", strconv.Itoa(internalPort)), feDomains, feIPs, dnsServersForArg(dnsArg))
+		if ferr != nil {
+			fmt.Fprintln(stdout, "[ERROR] SOCKS frontend:", ferr)
+			notify.NotifyError(profileName, "Ошибка запуска SOCKS")
+			log.Printf("[ERROR] SOCKS frontend: %v", ferr)
+			if !skipActiveProfileClear {
+				config.ClearActiveProfile()
+			}
+			return false, false, autoSwitch
+		}
+		activeSocksFrontend.Store(frontend)
+		if cs != nil {
+			cs.SetRouter(frontend.Router())
+		}
+		// When a kernel interface (wg-qwdtt/raw) is already active in a
+		// parallel daemon, its /1 routes would capture the frontend's
+		// direct-dial connections; install kernel bypass routes for our
+		// own domains up-front (same as the old socks-start behavior).
+		if len(feDomains) > 0 && (wireguard.IsKernelInterfaceActive() || wireguard.RawIfaceActive()) {
+			kgw4, kgw6 := wireguard.DefaultGatewayRoutes()
+			socksKernelRoutes = wireguard.AddKernelBypassRoutes(feDomains, kgw4, kgw6)
+		}
+		defer func() {
+			wireguard.ClearKernelBypassRoutes()
+			frontend.Stop()
+			activeSocksFrontend.CompareAndSwap(frontend, nil)
+			if cs != nil {
+				cs.SetRouter(corenet.NewRouter(nil, nil))
+			}
+		}()
+		log.Printf("[КЛИЕНТ] SOCKS frontend на %s:%d, внутренний loopback-порт %d", userBind, socksPort, internalPort)
 	} else if cfg.Listen == "" {
 		cfg.Listen = "127.0.0.1:" + defaultListenPort
+	}
+
+	if mode == "tun" || mode == "raw" {
+		// DNS interceptor for subdomain-aware kernel bypass: installs
+		// dynamic routes from DNS answers for bypass-suffix domains.
+		// Deferred stop also covers lazy starts from BL_RELOAD.
+		defer stopDNSInterceptor()
+		var dnsDomains []string
+		var dnsBlRaw, dnsBlFile string
+		var dnsApplied []string
+		if splitCfg != nil {
+			dnsDomains = splitCfg.Domains
+			dnsBlRaw = splitCfg.RawBl
+			dnsBlFile = splitCfg.RawFile
+			dnsApplied = splitCfg.Domains
+		}
+		maybeStartDNSInterceptor(dnsDomains, mode, dnsBlRaw, dnsBlFile, dnsApplied)
 	}
 
 	c, err := coreconfig.New(cfg)
@@ -653,6 +779,12 @@ func tryConnectProfile(
 	if splitCfg != nil && len(splitCfg.Domains) > 0 {
 		bypassDomains = splitCfg.Domains
 	}
+	// Kernel profiles enrich their bypass list with domains from
+	// already-running socks profiles (via read-only GET_BL), so direct
+	// socks traffic is not captured by the kernel tunnel.
+	if mode == "tun" || mode == "raw" {
+		bypassDomains = wireguard.MergeBypassDomains(bypassDomains, wireguard.FetchActiveSocksBypassDomains(profileName))
+	}
 
 	var timeout *time.Timer
 	if autoSwitch {
@@ -663,48 +795,65 @@ func tryConnectProfile(
 	// В raw-режиме go_client получает RAWCONF и блокируется на recvTunFD(),
 	// ожидая TUN fd через unix-сокет. Обычно это инициируется событием
 	// config_received из адаптера, но если событие теряется, подстраховываемся
-	// proactive-отправкой через 5 секунд.
-	var tunFdSent atomic.Bool
-	var rawConfData string
+	// proactive-отправкой через 5 секунд. Доставка fd и применение конфига
+	// идут через rawTunOnce, чтобы оба пути не дублировали друг друга:
+	// повторный SendTunFD падает на закрытый listener ребёнка, а повторный
+	// ApplyRawTUNConfig пересоздаёт интерфейс под живым TUN fd.
+	delivery := &rawTunOnce{}
+	sendTunFdOnce := func() (bool, error) {
+		return delivery.sendOnce(func() error {
+			tunFd := c.GetRawTunFD()
+			if tunFd == nil {
+				return errors.New("TUN fd не создан")
+			}
+			return c.SendTunFD(tunFd)
+		})
+	}
+	applyRawOnce := func(ip, dnsCSV string, mtu int, turnIPs []string) (bool, error) {
+		return delivery.applyOnce(func() error {
+			tunFd := c.GetRawTunFD()
+			if tunFd == nil {
+				return errors.New("TUN fd не создан")
+			}
+			return c.ApplyRawTUNConfig(ip, dnsCSV, mtu, turnIPs, bypassDomains, tunFd)
+		})
+	}
 	if mode == "raw" {
 		go func() {
 			select {
 			case <-time.After(5 * time.Second):
-				if !tunFdSent.Load() {
+				sentNow, err := sendTunFdOnce()
+				if err != nil {
+					log.Printf("[CORE] Proactive SendTunFD не удался: %v", err)
+					return
+				}
+				if sentNow {
 					log.Printf("[CORE] Proactive SendTunFD: event-driven path не сработал, пробуем явно")
-					tunFd := c.GetRawTunFD()
-					if tunFd != nil {
-						if err := c.SendTunFD(tunFd); err == nil {
-							tunFdSent.Store(true)
-							log.Printf("[CORE] Proactive SendTunFD успешно")
-						} else {
-							log.Printf("[CORE] Proactive SendTunFD не удался: %v", err)
-						}
-					}
-					// Пробуем применить RAWCONF даже если событие не дошло
-					rawConfData = c.GetRawConf()
-					if rawConfData != "" && strings.HasPrefix(rawConfData, "RAWCONF:") {
-						parts := strings.Split(strings.TrimPrefix(rawConfData, "RAWCONF:"), "|")
-						if len(parts) == 3 {
-							ip, dnsCSV := parts[0], parts[1]
-							mtu := 1280
-							if n, err := strconv.Atoi(parts[2]); err == nil && n > 0 {
-								mtu = n
-							}
-							turnIPs := c.GetTurnIPs()
-							tunFd := c.GetRawTunFD()
-							if tunFd != nil {
-								if err := c.ApplyRawTUNConfig(ip, dnsCSV, mtu, turnIPs, bypassDomains, tunFd); err == nil {
-									log.Printf("[CORE] Proactive ApplyRawTUNConfig успешно, IP=%s, MTU=%d", ip, mtu)
-									c.EmitRunning()
-									if timeout != nil {
-										timeout.Stop()
-									}
-								} else {
-									log.Printf("[CORE] Proactive ApplyRawTUNConfig не удался: %v", err)
-								}
-							}
-						}
+				}
+				// Пробуем применить RAWCONF даже если событие не дошло
+				conf := c.GetRawConf()
+				if !strings.HasPrefix(conf, "RAWCONF:") {
+					return
+				}
+				parts := strings.Split(strings.TrimPrefix(conf, "RAWCONF:"), "|")
+				if len(parts) != 3 {
+					return
+				}
+				ip, dnsCSV := parts[0], parts[1]
+				mtu := 1280
+				if n, err := strconv.Atoi(parts[2]); err == nil && n > 0 {
+					mtu = n
+				}
+				applied, err := applyRawOnce(ip, dnsCSV, mtu, c.GetTurnIPs())
+				if err != nil {
+					log.Printf("[CORE] Proactive ApplyRawTUNConfig не удался: %v", err)
+					return
+				}
+				if applied {
+					log.Printf("[CORE] Proactive ApplyRawTUNConfig успешно, IP=%s, MTU=%d", ip, mtu)
+					c.EmitRunning()
+					if timeout != nil {
+						timeout.Stop()
 					}
 				}
 			case <-stopCh:
@@ -855,22 +1004,35 @@ func tryConnectProfile(
 							// Отправляем TUN fd в go_client через unix сокет (SCM_RIGHTS)
 							// go_client ждёт fd через recvTunFD() после получения RAWCONF
 							log.Printf("[CONNECT] Calling SendTunFD fd=%d", tunFd.Fd())
-							if err := c.SendTunFD(tunFd); err != nil {
+							sentNow, err := sendTunFdOnce()
+							if err != nil {
 								notify.NotifyError(profileName, "Не удалось передать TUN fd в go_client")
 								log.Printf("[ERROR] Не удалось отправить TUN fd: %v", err)
 								continue
 							}
-							tunFdSent.Store(true)
-							log.Printf("[CORE] TUN fd=%d отправлен в go_client", tunFd.Fd())
+							if sentNow {
+								log.Printf("[CORE] TUN fd=%d отправлен в go_client", tunFd.Fd())
+							} else {
+								log.Printf("[CORE] TUN fd=%d уже отправлен proactive-путём", tunFd.Fd())
+							}
 
-							if err := c.ApplyRawTUNConfig(ip, dnsCSV, mtu, turnIPs, bypassDomains, tunFd); err != nil {
+							// Даже если fd доставил proactive-путь, конфиг применяем здесь:
+							// applyRawOnce идемпотентна и применит его только если
+							// proactive-путь этого ещё не сделал. Финальную проверку,
+							// split-cfg и уведомление ниже выполняем в любом случае.
+							applied, err := applyRawOnce(ip, dnsCSV, mtu, turnIPs)
+							if err != nil {
 								notify.NotifyError(profileName, "Не удалось настроить raw TUN интерфейс")
 								log.Printf("[ERROR] Не удалось настроить raw TUN: %v", err)
 								continue
 							}
-							log.Printf("[OK] Raw TUN интерфейс настроен, IP=%s, MTU=%d", ip, mtu)
-							log.Println("[OK] Туннель активен")
-							c.EmitRunning()
+							if applied {
+								log.Printf("[OK] Raw TUN интерфейс настроен, IP=%s, MTU=%d", ip, mtu)
+								log.Println("[OK] Туннель активен")
+								c.EmitRunning()
+							} else {
+								log.Printf("[CORE] Raw TUN уже настроен proactive-путём, продолжаем финальную проверку")
+							}
 
 							time.Sleep(2 * time.Second)
 							if err := testRawConnectivity(); err != nil {
@@ -886,7 +1048,7 @@ func tryConnectProfile(
 							log.Println("[*] Весь трафик теперь идет через VPN")
 
 							if splitCfg != nil {
-								_ = config.WriteSplitCfg(profileName, splitCfg.RawBl, splitCfg.RawFile, splitCfg.Domains, nil)
+								_ = config.WriteSplitCfg(profileName, splitCfg.RawBl, splitCfg.RawFile, splitCfg.Domains, wireguard.SplitRoutes())
 							}
 
 							if autoSwitch {
@@ -901,9 +1063,15 @@ func tryConnectProfile(
 							}
 						}
 					} else if mode == "socks" {
-						// WireGuard config for SOCKS mode - handled by go_client internally
+						// SOCKS mode: go_client serves SOCKS on the internal
+						// loopback port; the parent frontend (started above)
+						// is the user-facing entry point with bypass routing.
 						log.Println("[OK] Туннель активен (SOCKS5 режим)")
 						c.EmitRunning()
+						if splitCfg != nil {
+							_ = config.WriteSplitCfg(profileName, splitCfg.RawBl, splitCfg.RawFile, splitCfg.Domains, socksKernelRoutes)
+						}
+						notify.NotifyConnected(profileName, mode, int32(workers))
 						if timeout != nil {
 							timeout.Stop()
 						}
@@ -919,7 +1087,7 @@ func tryConnectProfile(
 						c.EmitRunning()
 
 						if splitCfg != nil {
-							_ = config.WriteSplitCfg(profileName, splitCfg.RawBl, splitCfg.RawFile, splitCfg.Domains, nil)
+							_ = config.WriteSplitCfg(profileName, splitCfg.RawBl, splitCfg.RawFile, splitCfg.Domains, wireguard.SplitRoutes())
 						}
 
 						if autoSwitch {
@@ -1047,21 +1215,6 @@ func isSocksPortInUse(port int) bool {
 	return false
 }
 
-func splitDomains(raw string) []string {
-	if raw == "" {
-		return nil
-	}
-	fields := strings.Fields(raw)
-	var out []string
-	for _, f := range fields {
-		f = strings.TrimSpace(f)
-		if f != "" {
-			out = append(out, f)
-		}
-	}
-	return out
-}
-
 func formatBytes(b int64) string {
 	const unit = 1024
 	if b < unit {
@@ -1185,17 +1338,9 @@ func normalizeVKJoinHash(input string) string {
 	return strings.Trim(strings.TrimSpace(s), "/")
 }
 
-func resolveDomainIPs(domains []string) ([]string, []string, error) {
-	return nil, nil, nil
-}
-
 func testRawConnectivity() error {
 	_, err := net.LookupHost("vk.com")
 	return err
-}
-
-func loadBypassRoutesFile(path string) ([]string, error) {
-	return nil, nil
 }
 
 func TailLogFile(path string) {

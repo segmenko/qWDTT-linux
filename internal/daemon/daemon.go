@@ -90,6 +90,19 @@ func (dm *DaemonManager) DaemonProfileName() string {
 	return dm.profile
 }
 
+// daemonWorkDir возвращает рабочий каталог демона: cwd запускающего
+// процесса. Демон переисполняется из тех же os.Args, поэтому относительные
+// пути аргументов connect (-bl-file и т.п.) должны резолвиться так же, как
+// в шелле пользователя, а не от "/". Pid/log/socket при этом абсолютны
+// (PidFilesDir) и от WorkDir не зависят.
+func daemonWorkDir() string {
+	wd, err := os.Getwd()
+	if err != nil || wd == "" {
+		return "/"
+	}
+	return wd
+}
+
 func (dm *DaemonManager) Start() (*os.Process, bool, error) {
 	// In the parent process: truncate the log file so each new
 	// connection session starts with a clean log (old sessions'
@@ -103,7 +116,7 @@ func (dm *DaemonManager) Start() (*os.Process, bool, error) {
 		PidFilePerm: 0o644,
 		LogFileName: LogFilePath(dm.DaemonProfileName()),
 		LogFilePerm: 0o644,
-		WorkDir:     "/",
+		WorkDir:     daemonWorkDir(),
 		Umask:       022,
 		Args:        append([]string{filepath.Base(os.Args[0])}, os.Args[1:]...),
 	}
