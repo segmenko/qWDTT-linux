@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -130,6 +131,7 @@ func cmdEdit(args []string, stdout io.Writer) error {
 	vkAuthMode := ""
 	teamsCacheFile := ""
 
+	var targetNames []string
 	i := 0
 	for i < len(names) {
 		arg := names[i]
@@ -201,24 +203,19 @@ func cmdEdit(args []string, stdout io.Writer) error {
 			}
 			teamsCacheFile = names[i]
 		default:
-			// It's a name
+			// It's a name (значения флагов сюда не попадают — они уже
+			// потреблены ветками выше; неизвестные -флаги игнорируем).
+			if !strings.HasPrefix(arg, "-") {
+				targetNames = append(targetNames, arg)
+			}
 		}
 		i++
 	}
 
-	// Re-extract names (non-flag args)
-	var targetNames []string
-	for _, a := range args {
-		if !strings.HasPrefix(a, "-") && a != "peer" && a != "password" && a != "hashes" && a != "device-id" && a != "listen" && a != "priority" && a != "workers" && a != "groups" && a != "group" &&
-			a != "--peer" && a != "--password" && a != "--hashes" && a != "--device-id" && a != "--listen" && a != "--priority" && a != "--workers" && a != "--groups" && a != "--group" {
-			targetNames = append(targetNames, a)
-		}
-	}
-
 	if group != "" {
-		// Expand group members
-		// For now, just use explicit names
+		targetNames = append(profile.NamesInGroup(group), targetNames...)
 	}
+	targetNames = expandNamesForCmd(targetNames, stdout)
 
 	if len(targetNames) == 0 {
 		return errors.New("usage: qwdtt edit <name1> [name2] ... [флаги]")
@@ -343,20 +340,44 @@ func cmdEdit(args []string, stdout io.Writer) error {
 	return nil
 }
 
+// expandNamesForCmd раскрывает маски (* ? [abc]) в именах профилей,
+// предупреждая о масках без совпадений.
+func expandNamesForCmd(names []string, stdout io.Writer) []string {
+	expanded, unmatched := profile.ExpandProfileMasks(names)
+	for _, m := range unmatched {
+		fmt.Fprintf(stdout, "[!] нет профилей по маске '%s'\n", m)
+	}
+	return expanded
+}
+
 func cmdRemove(args []string, stdout io.Writer) error {
 	if len(args) < 1 {
 		return errors.New("usage: qwdtt remove <name1> [name2] ... [-y]")
 	}
 
 	yes := false
+	group := ""
 	var names []string
-	for _, a := range args {
-		if n := strings.TrimLeft(a, "-"); strings.HasPrefix(a, "-") && (n == "y" || n == "yes") {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		n := strings.TrimLeft(a, "-")
+		switch {
+		case strings.HasPrefix(a, "-") && (n == "y" || n == "yes"):
 			yes = true
-		} else {
+		case strings.HasPrefix(a, "-") && n == "group":
+			i++
+			if i >= len(args) {
+				return errors.New("-group requires a value")
+			}
+			group = args[i]
+		default:
 			names = append(names, a)
 		}
 	}
+	if group != "" {
+		names = append(profile.NamesInGroup(group), names...)
+	}
+	names = expandNamesForCmd(names, stdout)
 
 	if len(names) == 0 {
 		return errors.New("usage: qwdtt remove <name1> [name2] ... [-y]")
@@ -414,6 +435,15 @@ func cmdMove(args []string, stdout io.Writer) error {
 	return nil
 }
 
+// peerDisplay — адрес peer без порта wdtt (только для ls/show; сами
+// данные профиля не меняются).
+func peerDisplay(peer string) string {
+	if host, _, err := net.SplitHostPort(peer); err == nil {
+		return host
+	}
+	return peer
+}
+
 func cmdList(args []string, stdout io.Writer) error {
 	// Read profiles from both directories
 	configDir := config.ConfigDir()
@@ -429,6 +459,7 @@ func cmdList(args []string, stdout io.Writer) error {
 		groups       []string
 		active       bool
 		mode         string // "tun" or "socks" or "raw" (only set if active)
+		phase        string // starting|connecting|running; "" у legacy-демонов
 		socksPort    int    // SOCKS5 port (only set if active)
 		readOnly     bool
 		subscription string // subscription name if managed, "" otherwise
@@ -477,22 +508,28 @@ func cmdList(args []string, stdout io.Writer) error {
 
 			active := false
 			mode := ""
+			phase := ""
 			socksPort := 0
 			if d, ok := runningDetails[name]; ok {
-				active = true
+				// Active — только подтверждённый running (legacy без фазы
+				// считаем активным: снимка у него ещё нет).
+				active = d.Phase == "running" || d.Phase == ""
 				mode = d.Mode
+				phase = d.Phase
 				socksPort = d.SocksPort
 			}
 
+			peer := peerDisplay(prof.PeerAddr)
 			info := profileInfo{
 				name:         name,
-				peer:         prof.PeerAddr,
+				peer:         peer,
 				hashes:       len(prof.Hashes),
 				status:       status,
 				priority:     prof.Priority,
 				groups:       prof.Groups,
 				active:       active,
 				mode:         mode,
+				phase:        phase,
 				socksPort:    socksPort,
 				readOnly:     isReadOnly,
 				subscription: prof.Subscription,
@@ -509,8 +546,8 @@ func cmdList(args []string, stdout io.Writer) error {
 			if len(name) > maxNameLen {
 				maxNameLen = len(name)
 			}
-			if len(prof.PeerAddr) > maxPeerLen {
-				maxPeerLen = len(prof.PeerAddr)
+			if len(peer) > maxPeerLen {
+				maxPeerLen = len(peer)
 			}
 		}
 	}
@@ -524,7 +561,7 @@ func cmdList(args []string, stdout io.Writer) error {
 	// If the autoswitch daemon is running, mark its current profile as active
 	// with the daemon's mode (and SOCKS5 port for socks mode).
 	if ad, ok := runningDetails["autoswitch"]; ok {
-		if cur := config.GetAutoswitchCurrentProfile(); cur != "" {
+		if cur := ad.CurrentProfile; cur != "" && ad.Phase == "running" {
 			markCurrent := func(src []profileInfo) []profileInfo {
 				for i := range src {
 					if src[i].name == cur {
@@ -712,8 +749,12 @@ func cmdList(args []string, stdout io.Writer) error {
 		return nil
 	}
 
-	// Show autoswitch status with mode info
-	currentAutoswitchProfile := config.GetAutoswitchCurrentProfile()
+	// Show autoswitch status with mode info. Current-профиль — из снимка
+	// состояния живого демона и только в фазе running.
+	currentAutoswitchProfile := ""
+	if ad, ok := runningDetails["autoswitch"]; ok && ad.Phase == "running" {
+		currentAutoswitchProfile = ad.CurrentProfile
+	}
 
 	printProfiles := func(profiles []profileInfo, title string) {
 		if len(profiles) == 0 {
@@ -725,13 +766,16 @@ func cmdList(args []string, stdout io.Writer) error {
 			modeStr := ""
 			if p.active {
 				activeMarker = "*"
-				if p.mode == "socks" {
+				switch p.mode {
+				case "socks":
 					modeStr = fmt.Sprintf(" [socks:%d]", p.socksPort)
-				} else if p.mode == "raw" {
+				case "raw":
 					modeStr = " [raw]"
-				} else {
+				case "tun":
 					modeStr = " [tun]"
 				}
+			} else if p.phase == "connecting" || p.phase == "starting" {
+				modeStr = " [connecting]"
 			}
 
 			// Mark current autoswitch profile
@@ -806,34 +850,39 @@ func cmdList(args []string, stdout io.Writer) error {
 		if d.Mode == "socks" {
 			portStr = fmt.Sprintf(":%d", d.SocksPort)
 		}
-		if currentAutoswitchProfile != "" {
+		if modeStr != "" {
 			fmt.Fprintf(stdout, "\n[*] Режим авто-переключения активен (%s%s, PID: qwdtt-autoswitch)\n", modeStr, portStr)
-			fmt.Fprintf(stdout, "[*] Текущий профиль autoswitch: %s%s%s\n", colorYellow, currentAutoswitchProfile, colorReset)
 		} else {
-			fmt.Fprintf(stdout, "\n[*] Режим авто-переключения активен (%s%s, PID: qwdtt-autoswitch)\n", modeStr, portStr)
-			fmt.Fprintln(stdout, "[*] Текущий профиль autoswitch: (нет активного подключения)")
+			fmt.Fprintln(stdout, "\n[*] Режим авто-переключения активен (PID: qwdtt-autoswitch)")
 		}
-	} else if config.GetActiveProfile() == "autoswitch" {
-		fmt.Fprintln(stdout, "\n[*] Режим авто-переключения активен (PID: qwdtt-autoswitch)")
 		if currentAutoswitchProfile != "" {
 			fmt.Fprintf(stdout, "[*] Текущий профиль autoswitch: %s%s%s\n", colorYellow, currentAutoswitchProfile, colorReset)
 		} else {
 			fmt.Fprintln(stdout, "[*] Текущий профиль autoswitch: (нет активного подключения)")
 		}
 	} else {
-		activeProfile := config.GetActiveProfile()
-		if activeProfile != "" {
-			modeStr := ""
-			if d, ok := runningDetails[activeProfile]; ok {
-				if d.Mode == "socks" {
-					modeStr = fmt.Sprintf(" [socks:%d]", d.SocksPort)
-				} else if d.Mode == "raw" {
-					modeStr = " [raw]"
-				} else {
-					modeStr = " [tun]"
-				}
+		// Без autoswitch: первый (по имени) запущенный демон в running.
+		names := make([]string, 0, len(runningDetails))
+		for name := range runningDetails {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			d := runningDetails[name]
+			if d.Phase != "running" && d.Phase != "" {
+				continue
 			}
-			fmt.Fprintf(stdout, "\n[*] Текущий профиль: %s%s%s%s\n", colorYellow, activeProfile, colorReset, modeStr)
+			modeStr := ""
+			switch d.Mode {
+			case "socks":
+				modeStr = fmt.Sprintf(" [socks:%d]", d.SocksPort)
+			case "raw":
+				modeStr = " [raw]"
+			case "tun":
+				modeStr = " [tun]"
+			}
+			fmt.Fprintf(stdout, "\n[*] Текущий профиль: %s%s%s%s\n", colorYellow, name, colorReset, modeStr)
+			break
 		}
 	}
 
@@ -845,8 +894,30 @@ func cmdShow(args []string, stdout io.Writer) error {
 		return errors.New("usage: qwdtt show <name1> [name2] ...")
 	}
 
+	group := ""
+	var names []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if n := strings.TrimLeft(a, "-"); strings.HasPrefix(a, "-") && n == "group" {
+			i++
+			if i >= len(args) {
+				return errors.New("-group requires a value")
+			}
+			group = args[i]
+			continue
+		}
+		names = append(names, a)
+	}
+	if group != "" {
+		names = append(profile.NamesInGroup(group), names...)
+	}
+	names = expandNamesForCmd(names, stdout)
+	if len(names) == 0 {
+		return errors.New("usage: qwdtt show <name1> [name2] ...")
+	}
+
 	var hadErrors bool
-	for _, name := range args {
+	for idx, name := range names {
 		prof, err := profile.LoadProfile(name)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[ERROR] %s: %v\n", name, err)
@@ -859,7 +930,7 @@ func cmdShow(args []string, stdout io.Writer) error {
 			fmt.Fprintf(stdout, " [read-only]")
 		}
 		fmt.Println()
-		fmt.Fprintf(stdout, "  Peer: %s\n", prof.PeerAddr)
+		fmt.Fprintf(stdout, "  Peer: %s\n", peerDisplay(prof.PeerAddr))
 		fmt.Fprintf(stdout, "  Password: %s\n", profile.MaskPassword(prof.Password))
 		fmt.Fprintf(stdout, "  Listen: %s\n", prof.Listen)
 		fmt.Fprintf(stdout, "  Workers: %d\n", prof.Workers)
@@ -880,7 +951,7 @@ func cmdShow(args []string, stdout io.Writer) error {
 		if prof.TeamsCacheFile != "" {
 			fmt.Fprintf(stdout, "  TeamsCacheFile: %s\n", prof.TeamsCacheFile)
 		}
-		if name != args[len(args)-1] {
+		if idx < len(names)-1 {
 			fmt.Println()
 		}
 	}
@@ -892,39 +963,76 @@ func cmdShow(args []string, stdout io.Writer) error {
 }
 
 func cmdEnable(args []string, stdout io.Writer) error {
-	if len(args) < 1 {
-		return errors.New("usage: qwdtt enable <name1> [name2] ...")
-	}
-
-	var hadErrors bool
-	for _, name := range args {
-		if err := profile.SetProfileEnabled(name, true); err != nil {
-			fmt.Fprintf(os.Stderr, "[ERROR] %s: %v\n", name, err)
-			hadErrors = true
-			continue
-		}
-		fmt.Fprintf(stdout, "[OK] %s: включен\n", name)
-	}
-
-	if hadErrors {
-		return errors.New("some profiles had errors")
-	}
-	return nil
+	return cmdSetEnabled(args, stdout, true)
 }
 
 func cmdDisable(args []string, stdout io.Writer) error {
+	return cmdSetEnabled(args, stdout, false)
+}
+
+func cmdSetEnabled(args []string, stdout io.Writer, enabled bool) error {
+	cmdName := "enable"
+	verb := "включен"
+	if !enabled {
+		cmdName = "disable"
+		verb = "отключен"
+	}
 	if len(args) < 1 {
-		return errors.New("usage: qwdtt disable <name1> [name2] ...")
+		return fmt.Errorf("usage: qwdtt %s <name1> [name2] ...", cmdName)
+	}
+
+	group := ""
+	ro := false
+	sub := false
+	var names []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		n := strings.TrimLeft(a, "-")
+		switch {
+		case strings.HasPrefix(a, "-") && n == "group":
+			i++
+			if i >= len(args) {
+				return errors.New("-group requires a value")
+			}
+			group = args[i]
+		case strings.HasPrefix(a, "-") && n == "ro":
+			ro = true
+		case strings.HasPrefix(a, "-") && n == "sub":
+			sub = true
+		default:
+			names = append(names, a)
+		}
+	}
+	if group != "" {
+		names = append(profile.NamesInGroup(group), names...)
+	}
+	if sub {
+		for _, n := range profile.ListAllProfileNames() {
+			if prof, err := profile.LoadProfile(n); err == nil && prof.Subscription != "" {
+				names = append(names, n)
+			}
+		}
+	}
+	if ro {
+		for _, n := range profile.ListAllProfileNames() {
+			if strings.HasPrefix(n, "ro-") {
+				names = append(names, n)
+			}
+		}
+	}
+	names = expandNamesForCmd(names, stdout)
+	if len(names) == 0 {
+		return fmt.Errorf("usage: qwdtt %s <name1> [name2] ...", cmdName)
 	}
 
 	var hadErrors bool
-	for _, name := range args {
-		if err := profile.SetProfileEnabled(name, false); err != nil {
+	for _, name := range names {
+		if err := profile.SetProfileEnabled(name, enabled); err != nil {
 			fmt.Fprintf(os.Stderr, "[ERROR] %s: %v\n", name, err)
 			hadErrors = true
 			continue
 		}
-		fmt.Fprintf(stdout, "[OK] %s: отключен\n", name)
+		fmt.Fprintf(stdout, "[OK] %s: %s\n", name, verb)
 	}
 
 	if hadErrors {
@@ -1233,9 +1341,26 @@ func savedSplitRoutesFor(profileName string) []string {
 	}
 	collect(profileName)
 	if profileName == "autoswitch" {
-		collect(config.GetAutoswitchCurrentProfile())
+		// Снимок читаем даже у мёртвого демона (Stale): current нужен
+		// именно для orphan-cleanup после SIGKILL.
+		if res := daemon.ResolveState("autoswitch"); res.State != nil {
+			collect(res.State.CurrentProfile)
+		}
 	}
 	return out
+}
+
+// resolveDisconnectProfile maps the name of the current autoswitch
+// sub-profile to the "autoswitch" pseudo-profile: the sub-profile has no
+// daemon of its own, so disconnecting it must stop the autoswitch daemon.
+func resolveDisconnectProfile(profileName string) string {
+	if profileName == "" || profileName == "autoswitch" {
+		return profileName
+	}
+	if res := daemon.ResolveState("autoswitch"); res.Status == daemon.StatusLive && res.State != nil && res.State.CurrentProfile == profileName {
+		return "autoswitch"
+	}
+	return profileName
 }
 
 func cmdDisconnect(args []string, stdout, stderr io.Writer) error {
@@ -1274,9 +1399,7 @@ func cmdDisconnect(args []string, stdout, stderr io.Writer) error {
 		return errors.New("disconnect --all: используйте Legacy-бинарник (go build .)")
 	}
 
-	if profileName == "" {
-		profileName = config.GetActiveProfile()
-	}
+	profileName = resolveDisconnectProfile(profileName)
 
 	// Collect running profiles (PID file + pgrep fallback via IsDaemonRunning)
 	var running []string
@@ -1332,6 +1455,7 @@ func cmdDisconnect(args []string, stdout, stderr io.Writer) error {
 
 	// Read persisted bypass routes BEFORE killing/removing state, for the
 	// orphaned-route fallback cleanup below.
+	resolved := daemon.ResolveState(profileName)
 	savedRoutes := savedSplitRoutesFor(profileName)
 
 	if !daemon.KillByPidFile(profileName) {
@@ -1340,21 +1464,29 @@ func cmdDisconnect(args []string, stdout, stderr io.Writer) error {
 	}
 
 	config.RemoveSplitCfg(profileName)
-	if profileName == "autoswitch" {
-		if cur := config.GetAutoswitchCurrentProfile(); cur != "" && cur != profileName {
-			config.RemoveSplitCfg(cur)
-		}
+	if profileName == "autoswitch" && resolved.State != nil && resolved.State.CurrentProfile != "" {
+		config.RemoveSplitCfg(resolved.State.CurrentProfile)
 	}
+	daemon.RemoveState(profileName)
 
-	if config.GetActiveProfile() == profileName {
+	// Kernel-cleanup нужен только если убитый демон владел kernel-режимом
+	// (или режим legacy-демона неизвестен, но интерфейс на месте).
+	kernelMode := resolved.State != nil && (resolved.State.Mode == "tun" || resolved.State.Mode == "raw")
+	if kernelMode || (resolved.State == nil && (wireguard.IsKernelInterfaceActive() || wireguard.RawIfaceActive())) {
 		// Демон уже завершён — выполняем fallback kernel-cleanup для обоих
 		// режимов (tun и raw). Каждая функция является no-op, если
 		// соответствующего интерфейса нет, поэтому вызывать обе безопасно.
-		if err := wireguard.TeardownWG(); err == nil {
+		// Сообщение выбираем по фактически существующему интерфейсу.
+		wgActive := wireguard.IsKernelInterfaceActive()
+		rawActive := wireguard.RawIfaceActive()
+		_ = wireguard.TeardownWG()
+		coreraw.TeardownRawTUN()
+		switch {
+		case rawActive:
+			fmt.Fprintln(stdout, "[OK] Raw TUN удалён")
+		case wgActive:
 			fmt.Fprintln(stdout, "[OK] WireGuard конфиг удалён")
 		}
-		coreraw.TeardownRawTUN()
-		config.ClearActiveProfile()
 	}
 
 	// Fallback: remove any orphaned bypass routes that the daemon could not
@@ -1375,20 +1507,18 @@ func cmdDisconnect(args []string, stdout, stderr io.Writer) error {
 }
 
 func cmdSwitch(stdout, stderr io.Writer) error {
-	if !daemon.IsDaemonRunning("autoswitch") {
+	// Цель — только живой autoswitch-демон из resolver'а: pgrep-подстроки
+	// по cmdline go_client-детей дают ложные срабатывания.
+	resolved := daemon.ResolveState("autoswitch")
+	if (resolved.Status != daemon.StatusLive && resolved.Status != daemon.StatusLegacy) || resolved.PID <= 0 {
 		return errors.New("Авто-переключение не запущено. Используйте: qwdtt con -auto-switch")
 	}
 
-	pid, err := daemon.ReadPidForProfile("autoswitch")
-	if err != nil || pid <= 0 {
-		return errors.New("Не удалось определить PID autoswitch daemon")
-	}
-
-	if err := syscall.Kill(pid, syscall.SIGUSR1); err != nil {
+	if err := syscall.Kill(resolved.PID, syscall.SIGUSR1); err != nil {
 		return fmt.Errorf("Не удалось отправить сигнал autoswitch daemon: %w", err)
 	}
 
-	config.ClearAutoswitchCurrentProfile()
+	// Current очистит сам демон, начав следующую попытку (PhaseConnecting).
 	fmt.Fprintln(stdout, "[OK] Переключение на следующий профиль...")
 	return nil
 }
@@ -1397,8 +1527,13 @@ func cmdDebug(args []string, stdout, stderr io.Writer) error {
 	// Basic debug info
 	fmt.Fprintf(stdout, "qWDTT-linux v1.5.1 debug info:\n")
 	fmt.Fprintf(stdout, "  Config dir: %s\n", config.ConfigDir())
-	fmt.Fprintf(stdout, "  Active profile: %s\n", config.GetActiveProfile())
-	fmt.Fprintf(stdout, "  Autoswitch current: %s\n", config.GetAutoswitchCurrentProfile())
+	if res := daemon.ResolveState("autoswitch"); res.State != nil {
+		fmt.Fprintf(stdout, "  Autoswitch: mode=%s phase=%s current=%q pid=%d\n", res.State.Mode, res.State.Phase, res.State.CurrentProfile, res.State.PID)
+	} else if res.Status == daemon.StatusLegacy {
+		fmt.Fprintf(stdout, "  Autoswitch: legacy daemon, pid=%d (без снимка состояния)\n", res.PID)
+	} else {
+		fmt.Fprintln(stdout, "  Autoswitch: none")
+	}
 
 	// Check running daemons
 	details := wireguard.GetRunningProfileDetails()
@@ -1462,9 +1597,19 @@ func cmdLog(args []string, stdout, stderr io.Writer) error {
 	var name string
 	if len(positional) > 0 {
 		name = positional[0]
+	} else if daemon.IsAutoSwitchDaemon() {
+		name = "autoswitch"
 	} else {
-		name = config.GetActiveProfile()
-		if name == "" {
+		// Первый запущенный демон по имени — чей лог и смотреть.
+		details := wireguard.GetRunningProfileDetails()
+		names := make([]string, 0, len(details))
+		for n := range details {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		if len(names) > 0 {
+			name = names[0]
+		} else {
 			name = "autoswitch"
 		}
 	}

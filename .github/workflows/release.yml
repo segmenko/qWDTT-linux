@@ -112,13 +112,13 @@ jobs:
 
           cd release
 
-          sha256sum * > checksums.txt
+          sha256sum * > SHA256SUMS.txt
 
           echo "Release files:"
           ls -lh
 
           echo "Checksums:"
-          cat checksums.txt
+          cat SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -132,4 +132,4 @@ jobs:
             release/qwdtt-linux-arm64
             release/qwdtt-linux-amd64.tar.gz
             release/qwdtt-linux-arm64.tar.gz
-            release/checksums.txt
+            release/SHA256SUMS.txt

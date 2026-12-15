@@ -335,13 +335,22 @@ func (d *dnsInterceptor) handleTCPConn(conn net.Conn) {
 }
 
 // handleQuery resolves one DNS query via upstream, installing dynamic routes
-// for bypass-matched names before returning the (unmodified) upstream answer.
+// for bypass-matched names before returning the upstream answer. AAAA
+// queries are answered locally with an empty NOERROR: the kernel tunnel
+// carries no IPv6, and a real AAAA would only send the client down the
+// (often dead) native v6 path instead of falling back to A immediately.
 func (d *dnsInterceptor) handleQuery(query []byte, origDst net.IP, viaTCP bool) []byte {
-	qname, _, err := parseDNSQuestion(query)
+	qname, qtype, err := parseDNSQuestion(query)
 	if err != nil {
 		// Not a parseable question: forward verbatim to orig/default upstream
 		// without route learning.
 		return d.forwardRaw(query, origDst, viaTCP)
+	}
+	if qtype == 28 { // AAAA
+		if d.debug.Load() {
+			log.Printf("[DNS] query %s AAAA filtered (empty NOERROR)", qname)
+		}
+		return buildEmptyNoError(query)
 	}
 	matched := corenet.DomainMatches(d.Patterns(), qname)
 	upstreams := d.pickUpstreams(origDst)
@@ -782,6 +791,27 @@ func isTruncatedDNS(msg []byte) bool {
 	return len(msg) >= 3 && msg[2]&0x02 != 0
 }
 
+// buildEmptyNoError builds a NOERROR response with zero answers, echoing
+// the query ID and first question (RD copied). Used to filter AAAA: a
+// resolver seeing NOERROR/NODATA retries with A instead of stalling on v6.
+func buildEmptyNoError(query []byte) []byte {
+	_, next, err := parseDNSName(query, 12)
+	if err != nil || next+4 > len(query) {
+		return buildServfail(query)
+	}
+	resp := make([]byte, 12, next+4)
+	copy(resp[:2], query[:2])
+	// QR=1, RA=1, RD copied from query if present, RCODE=0.
+	var flags uint16 = 0x8080
+	if len(query) >= 3 && query[2]&0x01 != 0 {
+		flags |= 0x0100
+	}
+	binary.BigEndian.PutUint16(resp[2:4], flags)
+	binary.BigEndian.PutUint16(resp[4:6], 1) // QDCOUNT (first question echoed below)
+	resp = append(resp, query[12:next+4]...)
+	return resp
+}
+
 func buildServfail(query []byte) []byte {
 	resp := make([]byte, 12)
 	if len(query) >= 4 {
@@ -809,7 +839,7 @@ func persistDynamicRoutes(dynamic []string, fbBl, fbFile string, fbApplied []str
 
 	profile, _ := daemonProfileName.Load().(string)
 	if profile == "autoswitch" {
-		profile = config.GetAutoswitchCurrentProfile()
+		profile = autoswitchCurrentFromState()
 	}
 	if profile == "" {
 		return

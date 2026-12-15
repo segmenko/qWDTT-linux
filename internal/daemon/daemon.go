@@ -104,12 +104,8 @@ func daemonWorkDir() string {
 }
 
 func (dm *DaemonManager) Start() (*os.Process, bool, error) {
-	// In the parent process: truncate the log file so each new
-	// connection session starts with a clean log (old sessions'
-	// entries are discarded).
-	if !daemon.WasReborn() {
-		_ = os.Truncate(LogFilePath(dm.DaemonProfileName()), 0)
-	}
+	// Лог здесь не обрекаем: обрезка делается ребёнком после взятия
+	// kernel-lock, иначе второй (отклонённый) старт затёр бы лог живого демона.
 
 	dm.daemonCtx = &daemon.Context{
 		PidFileName: PidFilePath(dm.DaemonProfileName()),
@@ -188,50 +184,17 @@ func cleanupPidFile(profile string) {
 	_ = os.Remove(PidFilePath(profile))
 }
 
-// IsAutoSwitchDaemon checks if the current process is an autoswitch daemon.
+// IsAutoSwitchDaemon reports whether a live autoswitch daemon exists
+// (state-снимок или legacy-pidfile с живым владельцем).
 func IsAutoSwitchDaemon() bool {
-	pid, err := os.ReadFile(PidFilePath("autoswitch"))
-	return err == nil && strings.TrimSpace(string(pid)) != ""
+	s := ResolveState("autoswitch").Status
+	return s == StatusLive || s == StatusLegacy
 }
 
 // IsDaemonRunning checks if a daemon process for the given profile is running.
 func IsDaemonRunning(profile string) bool {
-	pidStr, err := os.ReadFile(PidFilePath(profile))
-	if err != nil {
-		// Fallback: check via pgrep in case PID file was cleaned up
-		return isProcessRunningByName(profile)
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(pidStr)))
-	if err != nil {
-		return false
-	}
-	return isProcessAlive(pid)
-}
-
-// isProcessRunningByName checks if any qwdtt process contains the profile name in cmdline.
-func isProcessRunningByName(profile string) bool {
-	cmd := exec.Command("pgrep", "-f", "qwdtt")
-	output, err := cmd.Output()
-	if err != nil {
-		return false
-	}
-	pids := strings.Split(strings.TrimSpace(string(output)), "\n")
-	selfPID := fmt.Sprintf("%d", os.Getpid())
-	for _, pid := range pids {
-		pid = strings.TrimSpace(pid)
-		if pid == "" || pid == selfPID {
-			continue
-		}
-		cmdlinePath := fmt.Sprintf("/proc/%s/cmdline", pid)
-		cmdlineData, err := os.ReadFile(cmdlinePath)
-		if err != nil {
-			continue
-		}
-		if strings.Contains(string(cmdlineData), profile) {
-			return true
-		}
-	}
-	return false
+	s := ResolveState(profile).Status
+	return s == StatusLive || s == StatusLegacy
 }
 
 func initSignalHandler(done chan struct{}, sigCh chan os.Signal) {
@@ -277,14 +240,10 @@ func ReadPidForProfile(profile string) (int, error) {
 	return pid, nil
 }
 
-// pidBelongsToQwdtt проверяет, что PID принадлежит живому процессу qwdtt
-// (защита от устаревшего pid-файла с рециклированным PID).
-func pidBelongsToQwdtt(pid int) bool {
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
-	if err != nil {
-		return false
-	}
-	return strings.Contains(string(data), "qwdtt")
+// pidBelongsToQwdtt проверяет, что PID принадлежит демону именно этого
+// профиля (защита от устаревшего pid-файла с рециклированным PID).
+func pidBelongsToQwdtt(pid int, profile string) bool {
+	return pidBelongsToDaemon(pid, profile)
 }
 
 // forceKillTree принудительно завершает процесс; если он — лидер группы
@@ -327,7 +286,7 @@ func killDaemonProcess(pid int, profile string) bool {
 	if pid == os.Getpid() {
 		return false
 	}
-	if !pidBelongsToQwdtt(pid) {
+	if !pidBelongsToQwdtt(pid, profile) {
 		// Устаревший pid-файл (PID перешёл другому процессу) — только чистим файл.
 		CleanupPidFile(profile)
 		return false
@@ -370,11 +329,7 @@ func qwdttPids() []int {
 }
 
 func pidCmdlineMatchesProfile(pid int, profile string) bool {
-	cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
-	if err != nil {
-		return false
-	}
-	return strings.Contains(string(cmdline), profile)
+	return pidBelongsToDaemon(pid, profile)
 }
 
 func KillByPgrep(targetProfile string) {

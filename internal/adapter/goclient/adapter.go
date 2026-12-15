@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 	"golang.zx2c4.com/wireguard/wgctrl"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 
@@ -48,6 +49,7 @@ type Adapter struct {
 	stopping     atomic.Bool
 	stopCh       chan struct{}
 	wg           sync.WaitGroup
+	procDone     chan struct{} // закрывается waitProcess по выходу ребёнка
 
 	captchaResultCh chan string
 	turnCredsCh     chan TurnCredsPayload
@@ -152,6 +154,7 @@ func (a *Adapter) Start() error {
 	a.stdin = stdin
 	a.stdout = stdout
 	a.stderr = stderr
+	a.procDone = make(chan struct{})
 
 	a.wg.Add(3)
 	go a.forwardStdout()
@@ -187,16 +190,14 @@ func (a *Adapter) Stop() error {
 		_ = a.cmd.Process.Signal(syscall.SIGINT)
 	}
 
-	// waitProcess is added to a.wg; forwardStdout/forwardStderr are also in a.wg
-	// but they block on pipe reads until the process exits. We watch the process
-	// exit directly via cmd.ProcessState rather than waiting on the full wg.
-	processDone := make(chan struct{})
-	go func() {
-		// waitProcess calls cmd.Wait(), which reaps the process and closes pipes.
-		// Once it returns, forwardStdout/forwardStderr will also unblock (EOF).
-		a.wg.Wait()
-		close(processDone)
-	}()
+	// Ждём именно выхода процесса (procDone закрывает waitProcess), а не
+	// весь wg: forwarder-горутины могут ещё дренировать пайпы после смерти.
+	processDone := a.procDone
+	if processDone == nil {
+		closed := make(chan struct{})
+		close(closed)
+		processDone = closed
+	}
 
 	const graceful = 3 * time.Second
 	const force = 2 * time.Second
@@ -342,6 +343,9 @@ func (a *Adapter) forwardStderr() {
 // waitProcess waits for the go_client process to exit.
 func (a *Adapter) waitProcess() {
 	defer a.wg.Done()
+	if a.procDone != nil {
+		defer close(a.procDone)
+	}
 	if a.cmd == nil || a.cmd.Process == nil {
 		return
 	}
@@ -654,7 +658,7 @@ func (a *Adapter) ApplyWireGuardConfig(conf string, turnIPs []string, bypassDoma
 	gw4, gw6 := wireguard.DefaultGatewayRoutes()
 
 	// Full tunnel routes
-	for _, cidr := range []string{"0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"} {
+	for _, cidr := range []string{"0.0.0.0/1", "128.0.0.0/1"} {
 		_, dst, perr := net.ParseCIDR(cidr)
 		if perr != nil {
 			continue
@@ -662,6 +666,31 @@ func (a *Adapter) ApplyWireGuardConfig(conf string, turnIPs []string, bypassDoma
 		if e := netlink.RouteAdd(&netlink.Route{LinkIndex: link.Attrs().Index, Dst: dst}); e != nil {
 			log.Printf("[WARNING] failed to add route %s: %v", cidr, e)
 		}
+	}
+	if wgConfigHasIPv6(addr, wgCfg) {
+		for _, cidr := range []string{"::/1", "8000::/1"} {
+			_, dst, perr := net.ParseCIDR(cidr)
+			if perr != nil {
+				continue
+			}
+			if e := netlink.RouteAdd(&netlink.Route{LinkIndex: link.Attrs().Index, Dst: dst}); e != nil {
+				log.Printf("[WARNING] failed to add route %s: %v", cidr, e)
+			}
+		}
+	} else {
+		// Серверный конфиг без IPv6: пакеты в ::/1 + 8000::/1 ушли бы
+		// в WG и молча дропнулись cryptokey routing. Ставим blackhole:
+		// мгновенный unreachable и быстрый fallback приложений на v4.
+		for _, cidr := range []string{"::/1", "8000::/1"} {
+			_, dst, perr := net.ParseCIDR(cidr)
+			if perr != nil {
+				continue
+			}
+			if e := netlink.RouteAdd(&netlink.Route{Dst: dst, Type: unix.RTN_UNREACHABLE}); e != nil {
+				log.Printf("[WARNING] failed to add blackhole route %s: %v", cidr, e)
+			}
+		}
+		log.Printf("[ADAPTER] WireGuard конфиг без IPv6: ::/1 и 8000::/1 blackhole (unreachable)")
 	}
 
 	// Bypass ставим ПОСЛЕ туннельных маршрутов (более специфичный /32
@@ -739,23 +768,27 @@ func (a *Adapter) teardownNetwork() {
 }
 
 func (a *Adapter) teardownWGLocked() error {
-	if !a.wgConfigured {
-		return nil
-	}
+	// Безусловно: частичный ApplyWireGuardConfig мог оставить интерфейс
+	// и маршруты при wgConfigured=false. Все операции идемпотентны.
 	a.clearBypassRoutesLocked()
 	wireguard.ClearKernelBypassRoutes()
-	TeardownWG()
+	// Сносим и blackhole-маршруты: они не привязаны к интерфейсу,
+	// поэтому одного LinkDel для них недостаточно.
+	TeardownTunnelRoutes()
+	err := TeardownWG()
 	a.wgConfigured = false
-	return nil
+	return err
 }
 
 func (a *Adapter) teardownRawLocked() {
-	if !a.rawConfigured {
-		return
-	}
+	// fd закрываем безусловно: созданный в New() rawTunFD удерживает
+	// устройство, даже если ApplyRawTUNConfig так и не выполнился.
 	if a.rawTunFD != nil {
 		_ = a.rawTunFD.Close()
 		a.rawTunFD = nil
+	}
+	if !a.rawConfigured {
+		return
 	}
 	a.clearBypassRoutesLocked()
 	wireguard.ClearKernelBypassRoutes()
@@ -775,6 +808,26 @@ func (a *Adapter) clearBypassRoutesLocked() {
 		}
 	}
 	a.bypassRoutes = nil
+}
+
+// wgConfigHasIPv6 reports whether the tunnel carries IPv6: a v6 interface
+// Address or a v6 peer AllowedIPs entry. Without either, v6 routes into the
+// tunnel would be dropped by cryptokey routing, so the caller blackholes
+// ::/1 + 8000::/1 instead of routing them into the WG interface.
+func wgConfigHasIPv6(addr string, cfg wgtypes.Config) bool {
+	for _, aStr := range strings.Split(addr, ",") {
+		if ipnet, err := parseIPNet(aStr); err == nil && ipnet.IP.To4() == nil {
+			return true
+		}
+	}
+	for _, peer := range cfg.Peers {
+		for _, ipnet := range peer.AllowedIPs {
+			if ipnet.IP.To4() == nil {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // parseWGConfig parses a WireGuard config string.
@@ -1040,6 +1093,8 @@ func TeardownTunnelRoutes() {
 		_, dst, _ := net.ParseCIDR(cidr)
 		if dst != nil {
 			_ = netlink.RouteDel(&netlink.Route{Dst: dst})
+			// v6 CIDR-ы могли стоять как unreachable-blackhole.
+			_ = netlink.RouteDel(&netlink.Route{Dst: dst, Type: unix.RTN_UNREACHABLE})
 		}
 	}
 }

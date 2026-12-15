@@ -41,7 +41,7 @@ qWDTT-linux помогает управлять VPN-профилями из те
 
 - **Несколько режимов:** WireGuard через TUN, Raw TUN/TAP и SOCKS5 через gVisor.
 - **Работа без постоянного запуска от root:** TUN/TAP использует `cap_net_admin` capabilities; SOCKS5 работает без root.
-- **Auto-switch:** переключение между профилями при сбоях с учётом приоритетов.
+- **Auto-switch:** переключение между профилями при сбоях с учётом приоритетов; только включённые и загружаемые профили, круги повторяются до отключения.
 - **DNS:** Yandex, Cloudflare и Google через UDP или DNS-over-HTTPS, а также пользовательские resolvers.
 - **Bypass routes:** исключение доменов, IP и CIDR из туннеля; поддерживается JSON-файл и hot-reload с оговорёнными ограничениями.
 - **Suspend/Resume:** автоматическое переподключение после пробуждения системы с systemd.
@@ -91,9 +91,9 @@ qwdtt ls -A # active
 qwdtt sub update "My VPN"
 ```
 
-**Важно:** обновление подписки заменяет все связанные с ней профили: старые удаляются, затем загружаются актуальные. Используйте только доверенные источники подписок.
+**Важно:** обновление подписки заменяет все связанные с ней профили: старые удаляются, затем загружаются актуальные. Приоритет при этом сохраняется у профилей с теми же именами. Используйте только доверенные источники подписок.
 
-Если у вас есть отдельная ссылка `wdtt://` или 'qwdtt://', профиль можно добавить вручную:
+Если у вас есть отдельная ссылка `wdtt://` или `qwdtt://`, профиль можно добавить вручную:
 
 ```bash
 qwdtt add myserver 'wdtt://IP:56000:56001:0:PASS:HASH1,HASH2'
@@ -223,8 +223,8 @@ patchelf
 ### Скачивание и установка бинарника из Release
 
 Артефакты доступны для платформ:
-- x86_64 (`qwdtt-linux-amd64.tar.gz` или `qwdtt-amd64`)
-- arm64 (`qwdtt-linux-arm64.tar.gz` или `qwdtt-arm64`)
+- x86_64 (`qwdtt-linux-amd64.tar.gz` или `qwdtt-linux-amd64`)
+- arm64 (`qwdtt-linux-arm64.tar.gz` или `qwdtt-linux-arm64`)
 
 #### проверка командой
 ```
@@ -264,15 +264,29 @@ sudo setcap cap_net_admin+eip qwdtt
 
 ```bash
 # x86_64:
-curl -L -o qwdtt https://github.com/segmenko/qWDTT-linux/releases/download/v1.5.1/qwdtt-amd64
+curl -L -o qwdtt https://github.com/segmenko/qWDTT-linux/releases/download/v1.5.1/qwdtt-linux-amd64
 # arm64:
-# curl -L -o qwdtt https://github.com/segmenko/qWDTT-linux/releases/download/v1.5.1/qwdtt-arm64
+# curl -L -o qwdtt https://github.com/segmenko/qWDTT-linux/releases/download/v1.5.1/qwdtt-linux-arm64
 
 chmod +x qwdtt
 sudo mv qwdtt /usr/local/bin/
 sudo setcap cap_net_admin+eip qwdtt
 ```
 
+<details>
+<summary> show </summary>
+
+#### Проверка контрольной суммы
+
+У каждого файла релиза в секции **Assets** страницы релиза рядом с именем показана его SHA-256 подпись (digest) — её можно сверить визуально. Для проверки всех файлов одной командой скачайте `SHA256SUMS.txt` и файлы релиза в один каталог:
+
+```bash
+curl -L -O https://github.com/segmenko/qWDTT-linux/releases/download/v1.5.1/SHA256SUMS.txt
+sha256sum -c SHA256SUMS.txt
+# Ожидаемый вывод: каждая строка заканчивается на OK
+```
+
+</details>
 
 ### Установка автодополнения
 
@@ -314,7 +328,7 @@ GOARCH=arm64 go build -mod=vendor -trimpath -ldflags="-s -w" -o qwdtt ./cmd/qwdt
 ## Опционально: переместить в /usr/local/bin для доступа без полного пути
 # sudo mv qwdtt /usr/local/bin/
 
-### Установить capabilities
+### Установить capabilities, иначе только `--mode socks`
 sudo setcap cap_net_admin+eip qwdtt
 ```
 
@@ -374,7 +388,7 @@ qwdtt con -auto-switch -log
 qwdtt con --mode socks --pub
 qwdtt con --mode socks --public --socks-port 9051
 
-# Отключить текущий профиль autoswitch (переключится на следующий)
+# Отключить autoswitch (по имени текущего подпрофиля или без аргументов)
 qwdtt discon <current-profile-name>
 
 # Принудительно переключиться на следующий профиль в auto-switch режиме
@@ -406,9 +420,9 @@ qwdtt share myserver | tail -n1 | wl-copy  # скопировать share-ссы
 
 ```
 qwdtt connect <profile> [флаги]      - Подключиться к VPN (alias: con; без профиля — интерактивный выбор)
-qwdtt disconnect [profile] [-y]      - Отключиться от VPN (alias: discon; без профиля — отключить активный; -y — пропустить подтверждение)
+qwdtt disconnect [profile] [-y]      - Отключиться от VPN (alias: discon; без профиля — единственный запущенный демон или интерактивный выбор; имя текущего подпрофиля autoswitch отключает autoswitch целиком; -y — пропустить подтверждение)
 qwdtt switch                         - Переключить на следующий профиль в auto-switch режиме (alias: sw)
-qwdtt log [profile] [-n N] [-f]      - Показать лог демона (alias: lg; без профиля — autoswitch или активный)
+qwdtt log [profile] [-n N] [-f]      - Показать лог демона (alias: lg; без профиля — autoswitch, если запущен, иначе первый запущенный демон)
 qwdtt share <name> [-qwdtt|-q]       - Показать share-ссылку и QR-код (-qwdtt/-q: qwdtt://config? формат)
 qwdtt debug                          - Показать debug-информацию о состоянии подключения (alias: deb)
 qwdtt test [profile1 or link...] [флаги]    - Тестировать подключение (VKAuth, Workers, Connect, InternetCheck; без аргументов — все профили)
@@ -512,7 +526,8 @@ mv     - move
   - Опции: `auto`, `rjs`, `wv`
 - `-mode MODE` - режим подключения (default: tun)
   - Опции: `tun` — прямой WireGuard через kernel; `socks` — локальный SOCKS5 прокси
-  - `raw` — сырой IP-режим через TUN/TAP интерфейс, лучшая оптимизация на сервере 
+  - `raw` — сырой IP-режим через TUN/TAP интерфейс, лучшая оптимизация на сервере
+  - Алиасы: `wg`/`wgtun` = `tun`, `rawtun` = `raw`, `wgsocks` = `socks`
 - `-socks-port PORT` - порт SOCKS5 (default: 9050, требуется с `-mode socks`)
 - `-socks-user USER` - логин SOCKS5 (только с `-mode socks`)
 - `-socks-password PASS` - пароль SOCKS5 (только с `-mode socks`)
@@ -601,6 +616,7 @@ qwdtt bl unload -p socks-profile                      # для socks профи�
 - `-password PASS` - изменить пароль
 - `-hashes H1,H2` - изменить хеши
 - `-device-id ID` - изменить Device ID
+- `-group GROUP` - применить к профилям группы
 - `-listen ADDR` - изменить локальный UDP адрес (default: 127.0.0.1:9000)
  - `-priority N` - установить приоритет профиля (выше = раньше в auto-switch)
  - `-workers N` - установить количество воркеров (должно быть кратно 9: 9, 18, 27, ...)
@@ -619,7 +635,7 @@ qwdtt bl unload -p socks-profile                      # для socks профи�
 - `-dis` / `-disabled` - тестировать только отключённые профили
 - `-group GROUP` - тестировать все профили группы
 - `-sub` - тестировать все профили, управляемые подписками
-- `-mode MODE` - режим подключения: `tun`, `socks` или `raw` (default: tun)
+- `-mode MODE` - режим подключения: `tun`, `socks` или `raw` (алиасы: `wg`/`wgtun`, `rawtun`, `wgsocks`; default: tun)
 - `-socks-port N` - порт SOCKS5 (default: 9050, с `-mode socks`)
 - `-socks-user USER` - логин SOCKS5 (только с `-mode socks`)
 - `-socks-password PASS` - пароль SOCKS5 (только с `-mode socks`)
@@ -634,13 +650,18 @@ qwdtt bl unload -p socks-profile                      # для socks профи�
 ## Auto-switch и режимы подключения
 
 **Auto-switch (autoswitch):**
-- Только один autoswitch daemon может быть запущен одновременно
-- Autoswitch работает в режиме `tun` (по умолчанию) или `socks` (`--mode socks`)
-- При подключении можно переключать профили: `qwdtt discon <current-profile>`
-- В режиме autoswitch все профили используют один и тот же режим (tun или socks)
+- Только один autoswitch daemon может быть запущен одновременно; в режимах `tun`/`raw` одновременно владеет сетью не более одного kernel-демона (второй не стартует)
+- Autoswitch работает в одном режиме на всех профилях: `tun` (по умолчанию), `raw` или `socks` (`--mode`)
+- Порядок профилей: включённые и загружаемые (есть peer/password), сначала с более высоким приоритетом, при равных — по имени; явно указанный стартовый профиль (`qwdtt con <profile> -auto-switch`) идёт первым, даже если отключён
+- При сбое попытки или разрыве текущего соединения — переход к следующему профилю (пауза 2 с; один и тот же `device_id` не переиспользуется чаще, чем раз в 5 с); после последнего профиля круг повторяется с первого — демон сам не завершается
+- Список профилей пересобирается в начале каждого круга: enable/disable и смену приоритета подхватывает со следующего круга
+- Ручное переключение — `qwdtt switch` (`sw`); остановка — `qwdtt discon` или `qwdtt discon <текущий-подпрофиль>`
+- Таймаут на установку соединения одной попытки — `-timeout` (по умолчанию 120 с)
 
 **Режим tun:**
+- Алиасы для `-mode` (в `connect` и `test`): `wg`/`wgtun` = `tun`, `rawtun` = `raw`, `wgsocks` = `socks`
 - Только одно активное tun-соединение (через WireGuard kernel interface `wg-qwdtt`)
+- Туннель работает только по IPv4: на время tun/raw-сессии маршруты `::/1` и `8000::/1` ставятся в unreachable-blackhole, поэтому приложения сразу откатываются на IPv4 вместо зависания на недоступном нативном IPv6 (явные bypass `/128` из bl-списка при этом продолжают ходить напрямую)
 
 **Режим socks:**
 - SOCKS5 прокси через gVisor (без root)
@@ -648,6 +669,7 @@ qwdtt bl unload -p socks-profile                      # для socks профи�
 
 **Режим raw:**
 - Использует `netlink` для настройки маршрутов и IP-адреса
+- IPv4-only, как и `tun`: IPv6 на время сессии уходит в unreachable-blackhole (`::/1`, `8000::/1`), туннельный адрес выдаётся сервером через RAWCONF
 - MSS clamp выполняется через nftables (GO библиотека `google/nftables)
 - Флаг `-raw-port PORT` задаёт порт для обратного соединения (default: 56003)
 
@@ -692,11 +714,13 @@ qwdtt://config?name=Имя&peer=IP:DTLSPort&hashes=hash1,hash2&workers=18&port=9
 - Профили с более высоким приоритетом используются первыми в `-auto-switch`
 - По умолчанию priority = 0
 - Пример: `qwdtt edit myserver -priority 100`
+- При обновлении подписки прежний приоритет сохраняется у профилей с теми же именами
 
 **Отключенные профили:**
 - Не отображаются в интерактивном выборе
 - Не используются в `-auto-switch`
 - Можно подключиться явно: `qwdtt con disabled-profile`
+- Незагружаемые профили (битый JSON, недоступный `link_file`, пустой peer/password) не показываются в `ls` и не участвуют в `-auto-switch`
 
 **Read-only профили (NixOS):**
 - Управляются через NixOS конфигурацию
@@ -769,13 +793,13 @@ qwdtt sub add "My VPN" "https://example.com/sub.json"
 qwdtt sub show
 
 # Обновить конкретную подписку
-qwdtt sub update "Qubit VPN"
+qwdtt sub update "DarkBit VPN"
 
 # Обновить все подписки
 qwdtt sub update
 
 # Удалить подписку и все её профили
-qwdtt sub rm "Qubit VPN" -y
+qwdtt sub rm "DarkBit VPN" -y
 ```
 
 ## DNS Resolvers

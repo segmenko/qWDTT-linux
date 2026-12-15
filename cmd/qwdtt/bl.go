@@ -210,9 +210,12 @@ func blInit(positionals []string, file string, stdout io.Writer) error {
 // always one of tun/raw/socks. An error is returned when no suitable running
 // daemon can be found.
 func resolveBlSocket(explicitProfile string) (sock string, targetProfile, mode string, err error) {
-	autoswitchRunning := daemon.IsAutoSwitchDaemon()
-	autoswitchCurrent := config.GetAutoswitchCurrentProfile()
 	details := wireguard.GetRunningProfileDetails()
+	ad, autoswitchRunning := details["autoswitch"]
+	autoswitchCurrent := ""
+	if autoswitchRunning {
+		autoswitchCurrent = ad.CurrentProfile
+	}
 
 	var socketProfile string
 	if explicitProfile != "" {
@@ -224,26 +227,22 @@ func resolveBlSocket(explicitProfile string) (sock string, targetProfile, mode s
 		}
 	} else {
 		// bl without arguments works ONLY with tun/raw (kernel interface):
-		// several socks profiles may run at once, so active_profile cannot
-		// unambiguously identify them.
-		if autoswitchRunning && autoswitchCurrent != "" {
-			if d, ok := details[autoswitchCurrent]; ok && (d.Mode == "tun" || d.Mode == "raw") {
-				socketProfile, targetProfile = "autoswitch", autoswitchCurrent
-			}
+		// several socks profiles may run at once, so a single running
+		// kernel daemon must be identified unambiguously.
+		if autoswitchRunning && autoswitchCurrent != "" && (ad.Mode == "tun" || ad.Mode == "raw") {
+			socketProfile, targetProfile = "autoswitch", autoswitchCurrent
 		}
 		if socketProfile == "" {
-			if active := config.GetActiveProfile(); active != "" && active != "autoswitch" {
-				if d, ok := details[active]; ok && (d.Mode == "tun" || d.Mode == "raw") {
-					socketProfile, targetProfile = active, active
-				}
+			names := make([]string, 0, len(details))
+			for name := range details {
+				names = append(names, name)
 			}
-		}
-		if socketProfile == "" {
-			for name, d := range details {
+			sort.Strings(names)
+			for _, name := range names {
 				if name == "autoswitch" {
 					continue
 				}
-				if d.Mode == "tun" || d.Mode == "raw" {
+				if d := details[name]; d.Mode == "tun" || d.Mode == "raw" {
 					socketProfile, targetProfile = name, name
 					break
 				}
@@ -254,7 +253,12 @@ func resolveBlSocket(explicitProfile string) (sock string, targetProfile, mode s
 		}
 	}
 
-	d, ok := details[targetProfile]
+	// Режим берём у демона-сокета: для подпрофиля autoswitch детали живут
+	// под ключом "autoswitch", а не под именем профиля.
+	d, ok := details[socketProfile]
+	if !ok {
+		d, ok = details[targetProfile]
+	}
 	if !ok {
 		return "", "", "", fmt.Errorf("не удалось определить параметры запущенного профиля %q", targetProfile)
 	}
@@ -604,25 +608,27 @@ func getBlFileForProfile(profile string) string {
 }
 
 // getCurrentBlFile returns the bl-file path from the currently active tun/raw
-// profile. Priority: autoswitch current (tun/raw) -> active_profile (tun/raw)
-// -> any running tun/raw. Socks profiles are NOT used.
+// profile. Priority: autoswitch current (tun/raw) -> any running tun/raw.
+// Socks profiles are NOT used.
 func getCurrentBlFile() string {
 	details := wireguard.GetRunningProfileDetails()
 
-	if daemon.IsAutoSwitchDaemon() {
-		if cur := config.GetAutoswitchCurrentProfile(); cur != "" {
-			if d, ok := details[cur]; ok && (d.Mode == "tun" || d.Mode == "raw") {
-				return d.BlackListFile
-			}
+	if ad, ok := details["autoswitch"]; ok && ad.CurrentProfile != "" && (ad.Mode == "tun" || ad.Mode == "raw") {
+		// Split-cfg демона пишется под именем подпрофиля, а не "autoswitch".
+		if _, file, _, _, _ := config.ReadSplitCfgFull(ad.CurrentProfile); file != "" {
+			return file
 		}
 	}
-	if active := config.GetActiveProfile(); active != "" && active != "autoswitch" {
-		if d, ok := details[active]; ok && (d.Mode == "tun" || d.Mode == "raw") {
-			return d.BlackListFile
-		}
+	names := make([]string, 0, len(details))
+	for name := range details {
+		names = append(names, name)
 	}
-	for _, d := range details {
-		if d.Mode == "tun" || d.Mode == "raw" {
+	sort.Strings(names)
+	for _, name := range names {
+		if name == "autoswitch" {
+			continue
+		}
+		if d := details[name]; (d.Mode == "tun" || d.Mode == "raw") && d.BlackListFile != "" {
 			return d.BlackListFile
 		}
 	}

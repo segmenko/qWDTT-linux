@@ -99,6 +99,22 @@ type Core struct {
 	tunFdSockPath string
 }
 
+// NormalizeMode приводит пользовательское имя режима к каноническому
+// tun|raw|socks. Алиасы: wg/wgtun → tun, rawtun → raw, wgsocks → socks
+// (регистр и пробелы по краям игнорируются). Неизвестное значение
+// возвращается как есть с ok=false — валидация ниже даст прежнюю ошибку.
+func NormalizeMode(mode string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "tun", "wg", "wgtun":
+		return "tun", true
+	case "raw", "rawtun":
+		return "raw", true
+	case "socks", "wgsocks":
+		return "socks", true
+	}
+	return mode, false
+}
+
 // New создаёт Core с go_client адаптером.
 func New(cfg Config) (*Core, error) {
 	if cfg.Listen == "" {
@@ -115,6 +131,9 @@ func New(cfg Config) (*Core, error) {
 	}
 	if cfg.Mode == "" {
 		cfg.Mode = "tun"
+	}
+	if normalized, ok := NormalizeMode(cfg.Mode); ok {
+		cfg.Mode = normalized
 	}
 	if cfg.SocksPort <= 0 {
 		cfg.SocksPort = DefaultSocksPort
@@ -196,7 +215,7 @@ func New(cfg Config) (*Core, error) {
 			return nil, fmt.Errorf("create raw tun: %w", err)
 		}
 		c.rawTunFD = tunFd
-		log.Printf("[CORE] Raw-режим: TUN %s создан (fd=%d), ждём go_client", raw.RawIfaceName, tunFd.Fd())
+		log.Printf("[CORE] Raw-режим: TUN %s создан, ждём go_client", raw.RawIfaceName)
 	}
 	return c, nil
 }
@@ -281,7 +300,7 @@ func buildGoClientArgs(cfg Config) []string {
 // New() сразу после запуска go_client, чтобы go_client мог получить fd через
 // recvTunFD (аналог TunFdBridge в Android приложении).
 func (c *Core) SendTunFD(f *os.File) error {
-	log.Printf("[CORE] SendTunFD: fd=%d sockPath=%s", f.Fd(), c.tunFdSockPath)
+	log.Printf("[CORE] SendTunFD: sockPath=%s", c.tunFdSockPath)
 	if c.tunFdSockPath == "" {
 		return fmt.Errorf("tunFdSockPath не задан")
 	}
@@ -313,7 +332,7 @@ func (c *Core) SendTunFD(f *os.File) error {
 	if err != nil {
 		return fmt.Errorf("отправка TUN fd: %w", err)
 	}
-	log.Printf("[CORE] TUN fd=%d отправлен в go_client через unix сокет", f.Fd())
+	log.Printf("[CORE] TUN fd отправлен в go_client через unix сокет")
 	return nil
 }
 

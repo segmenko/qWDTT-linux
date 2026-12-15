@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/qwdtt/qwdtt/internal/config"
+	"github.com/qwdtt/qwdtt/internal/daemon"
 )
 
 func runBl(t *testing.T, args ...string) (string, string, error) {
@@ -151,7 +152,12 @@ func TestSavedSplitRoutesFor(t *testing.T) {
 	if err := config.WriteSplitCfg("prof2", "", "", nil, []string{"5.6.7.8/32", "9.9.9.9/32"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := config.SetAutoswitchCurrentProfile("prof2"); err != nil {
+	// Снимок мёртвого демона: savedSplitRoutesFor обязан прочитать current
+	// и из Stale-состояния (orphan-cleanup после SIGKILL).
+	if err := daemon.WriteState(daemon.DaemonState{
+		PID: 2147483647, Profile: "autoswitch", Mode: "raw",
+		Phase: daemon.PhaseRunning, CurrentProfile: "prof2",
+	}); err != nil {
 		t.Fatal(err)
 	}
 

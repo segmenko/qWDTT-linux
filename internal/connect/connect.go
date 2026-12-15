@@ -79,6 +79,55 @@ var (
 	daemonProfileName atomic.Value
 )
 
+// daemonStateWriter пишет снимки состояния демона: единственный писатель —
+// процесс демона, читатели идут через daemon.ResolveState.
+type daemonStateWriter struct {
+	mu        sync.Mutex
+	profile   string
+	mode      string
+	socksPort int
+	seq       uint64
+}
+
+func (w *daemonStateWriter) write(phase daemon.DaemonPhase, current string) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.seq++
+	st := daemon.DaemonState{
+		PID:            os.Getpid(),
+		Profile:        w.profile,
+		Mode:           w.mode,
+		Phase:          phase,
+		CurrentProfile: current,
+		SocksPort:      w.socksPort,
+		Seq:            w.seq,
+		UpdatedAt:      time.Now(),
+	}
+	if err := daemon.WriteState(st); err != nil {
+		log.Printf("[WARNING] не удалось записать состояние демона: %v", err)
+	}
+}
+
+var activeDaemonState atomic.Pointer[daemonStateWriter]
+
+func writeDaemonState(phase daemon.DaemonPhase, current string) {
+	if w := activeDaemonState.Load(); w != nil {
+		w.write(phase, current)
+	}
+}
+
+// autoswitchCurrentFromState — текущий подпрофиль autoswitch из снимка
+// состояния (пишет этот же процесс-демон на running).
+func autoswitchCurrentFromState() string {
+	if res := daemon.ResolveState("autoswitch"); res.State != nil {
+		return res.State.CurrentProfile
+	}
+	return ""
+}
+
 const wgIface = "wg-qwdtt"
 const defaultListenPort = "9000"
 const defaultWorkers = 9
@@ -87,6 +136,9 @@ const defaultWorkers = 9
 func Connect(params ConnectParams, stdout io.Writer) (*ConnectResult, error) {
 	if params.AutoSwitchTimeout == 0 {
 		params.AutoSwitchTimeout = 120 * time.Second
+	}
+	if normalized, ok := coreconfig.NormalizeMode(params.Mode); ok {
+		params.Mode = normalized
 	}
 
 	daemonProfile := params.ProfileName
@@ -109,35 +161,35 @@ func Connect(params ConnectParams, stdout io.Writer) (*ConnectResult, error) {
 			if !daemon.KillByPidFile("autoswitch") {
 				daemon.KillByPgrep("autoswitch")
 			}
-			config.ClearAutoswitchCurrentProfile()
-			if config.GetActiveProfile() == "autoswitch" {
-				config.ClearActiveProfile()
-			}
+			daemon.RemoveState("autoswitch")
 			fmt.Fprintln(stdout, "[OK] Авто-переключение остановлено")
 			return &ConnectResult{Connected: false, Profile: "autoswitch"}, nil
 		} else if !params.AutoSwitch && daemon.IsDaemonRunning(daemonProfile) {
+			resolved := daemon.ResolveState(daemonProfile)
 			fmt.Fprintf(stdout, "[*] Остановка профиля '%s'...\n", daemonProfile)
 			if !daemon.KillByPidFile(daemonProfile) {
 				fmt.Fprintln(stdout, "[*] Pid файл не найден, fallback на pgrep...")
 				daemon.KillByPgrep(daemonProfile)
 			}
 			config.RemoveSplitCfg(daemonProfile)
-			activeProfile := config.GetActiveProfile()
-			if activeProfile == daemonProfile {
-				// Демон уже завершён — выполняем kernel-cleanup здесь,
-				// чтобы не оставлять висеть интерфейсы и маршруты в случае
-				// если демон был убит жёстко (SIGKILL) и не успел это сделать сам.
-				if params.Mode == "raw" {
-					coreraw.TeardownRawTUN()
+			daemon.RemoveState(daemonProfile)
+			// Демон уже завершён — выполняем kernel-cleanup, если он владел
+			// kernel-режимом (или режим неизвестен у legacy-демона, но
+			// интерфейс на месте), чтобы не оставлять висеть интерфейсы и
+			// маршруты в случае, если демон был убит жёстко (SIGKILL).
+			kernelMode := resolved.State != nil && (resolved.State.Mode == "tun" || resolved.State.Mode == "raw")
+			wgActive := wireguard.IsKernelInterfaceActive()
+			rawActive := wireguard.RawIfaceActive()
+			if kernelMode || (resolved.State == nil && (wgActive || rawActive)) {
+				_ = wireguard.TeardownWG()
+				coreraw.TeardownRawTUN()
+				wireguard.TeardownTunnelRoutes()
+				switch {
+				case rawActive:
 					fmt.Fprintln(stdout, "[OK] Raw TUN очищен")
-				} else {
-					_ = wireguard.TeardownWG()
+				case wgActive:
 					fmt.Fprintln(stdout, "[OK] WireGuard конфиг удалён")
 				}
-				if cur := config.GetAutoswitchCurrentProfile(); cur != "" {
-					config.RemoveSplitCfg(cur)
-				}
-				config.ClearActiveProfile()
 			}
 			// Уведомление об отключении отправляет сам демон при обработке
 			// stopCh (NotifyDisconnectedSync, ограничение 1s) — здесь дубль
@@ -154,18 +206,6 @@ func Connect(params ConnectParams, stdout io.Writer) (*ConnectResult, error) {
 			notify.NotifyError("autoswitch", msg)
 			return nil, errors.New(msg)
 		}
-		if params.Mode == "tun" && false {
-			msg := fmt.Sprintf("Интерфейс %s уже используется", wgIface)
-			log.Printf("[ERROR] %s", msg)
-			notify.NotifyError("autoswitch", msg)
-			return nil, errors.New(msg)
-		}
-		if params.Mode == "tun" && false {
-			msg := fmt.Sprintf("Интерфейс %s уже используется в raw-режиме", "raw-qwdtt")
-			log.Printf("[ERROR] %s", msg)
-			notify.NotifyError("autoswitch", msg)
-			return nil, errors.New(msg)
-		}
 	} else {
 		if daemon.IsDaemonRunning(daemonProfile) {
 			msg := fmt.Sprintf("Профиль '%s' уже запущен", daemonProfile)
@@ -173,49 +213,28 @@ func Connect(params ConnectParams, stdout io.Writer) (*ConnectResult, error) {
 			notify.NotifyError(params.ProfileName, msg)
 			return nil, errors.New(msg)
 		}
-		if params.Mode == "tun" {
-			if daemon.IsDaemonRunning("autoswitch") {
-				autoswitchMode := config.GetAutoswitchCurrentProfile()
-				_ = autoswitchMode
-				if autoswitchMode == "tun" || autoswitchMode == "raw" {
-					msg := fmt.Sprintf("Уже запущено авто-переключение в режиме %s", autoswitchMode)
-					log.Printf("[ERROR] %s", msg)
-					notify.NotifyError(params.ProfileName, msg)
-					return nil, errors.New(msg)
-				}
+	}
+
+	// Быстрый отказ, если kernel-режим уже занят другим демоном. Это только
+	// консультативная проверка: авторитетный арбитр — kernel-lock в демоне.
+	if params.Mode == "tun" || params.Mode == "raw" {
+		for name, d := range wireguard.GetRunningProfileDetails() {
+			if name == "autoswitch" && params.AutoSwitch {
+				continue
 			}
-			if false {
-				msg := fmt.Sprintf("Интерфейс %s уже используется", wgIface)
+			if d.Mode == "tun" || d.Mode == "raw" {
+				msg := fmt.Sprintf("Уже запущен kernel-демон '%s' в режиме %s", name, d.Mode)
 				log.Printf("[ERROR] %s", msg)
 				notify.NotifyError(params.ProfileName, msg)
 				return nil, errors.New(msg)
 			}
-			if false {
-				msg := fmt.Sprintf("Интерфейс %s уже используется в raw-режиме", "raw-qwdtt")
-				log.Printf("[ERROR] %s", msg)
-				notify.NotifyError(params.ProfileName, msg)
-				return nil, errors.New(msg)
-			}
-		} else if params.Mode == "raw" {
-			if false {
-				msg := fmt.Sprintf("Интерфейс %s уже используется", "raw-qwdtt")
-				log.Printf("[ERROR] %s", msg)
-				notify.NotifyError(params.ProfileName, msg)
-				return nil, errors.New(msg)
-			}
-			if false {
-				msg := fmt.Sprintf("Интерфейс %s уже используется в tun-режиме", wgIface)
-				log.Printf("[ERROR] %s", msg)
-				notify.NotifyError(params.ProfileName, msg)
-				return nil, errors.New(msg)
-			}
-		} else if params.Mode == "socks" {
-			if isSocksPortInUse(params.SocksPort) {
-				msg := fmt.Sprintf("Порт SOCKS5 %d уже используется", params.SocksPort)
-				log.Printf("[ERROR] %s", msg)
-				notify.NotifyError(params.ProfileName, msg)
-				return nil, errors.New(msg)
-			}
+		}
+	} else if params.Mode == "socks" && !params.AutoSwitch {
+		if isSocksPortInUse(params.SocksPort) {
+			msg := fmt.Sprintf("Порт SOCKS5 %d уже используется", params.SocksPort)
+			log.Printf("[ERROR] %s", msg)
+			notify.NotifyError(params.ProfileName, msg)
+			return nil, errors.New(msg)
 		}
 	}
 
@@ -333,51 +352,48 @@ func Connect(params ConnectParams, stdout io.Writer) (*ConnectResult, error) {
 	daemonBlRaw.Store(params.BlackList)
 	daemonProfileName.Store(dm.DaemonProfileName())
 
+	daemonName := dm.DaemonProfileName()
+	// Kernel-lock: ровно один демон владеет tun/raw сетью (включая
+	// autoswitch в этих режимах). Socks-параллельность не ограничивается.
+	if params.Mode == "tun" || params.Mode == "raw" {
+		release, acquired, err := daemon.AcquireKernelLock()
+		if err != nil {
+			log.Printf("[ERROR] kernel lock: %v", err)
+			daemon.CleanupPidFile(daemonName)
+			return nil, fmt.Errorf("kernel lock: %w", err)
+		}
+		if !acquired {
+			msg := "kernel-режим (tun/raw) уже занят другим демоном"
+			log.Printf("[ERROR] %s", msg)
+			notify.NotifyError(daemonName, msg)
+			daemon.CleanupPidFile(daemonName)
+			return nil, errors.New(msg)
+		}
+		defer release()
+	}
+	// Лог обрекаем только после взятия лока: отклонённый второй демон
+	// не должен затирать лог живого.
+	_ = os.Truncate(daemon.LogFilePath(daemonName), 0)
+
+	stateWriter := &daemonStateWriter{profile: daemonName, mode: params.Mode, socksPort: params.SocksPort}
+	activeDaemonState.Store(stateWriter)
+	defer daemon.RemoveState(daemonName)
+	stateWriter.write(daemon.PhaseStarting, "")
+
 	cs := captcha.NewCaptchaSocket(dm.DaemonProfileName())
 	cs.SetStatus(params.Mode, params.SocksPort)
 	cs.SetBlReloadHandler(handleBlReloadConnect)
 	if err := cs.Start(); err != nil {
-		log.Printf("[WARNING] Не удалось запустить socket для капчи: %v", err)
+		// Сокет — control plane демона: занят живым демоном, продолжать нельзя.
+		log.Printf("[ERROR] Не удалось запустить socket для капчи: %v", err)
+		daemon.CleanupPidFile(daemonName)
+		return nil, fmt.Errorf("socket: %w", err)
 	}
 	defer cs.Stop()
 	defer dm.Release()
-	if params.AutoSwitch {
-		if err := config.SetActiveProfile("autoswitch"); err != nil {
-			log.Printf("[WARNING] Не удалось сохранить активный профиль: %v", err)
-		}
-		defer func() {
-			config.ClearAutoswitchCurrentProfile()
-		}()
-	} else if params.Mode == "tun" || params.Mode == "raw" {
-		if err := config.SetActiveProfile(params.ProfileName); err != nil {
-			log.Printf("[WARNING] Не удалось сохранить активный профиль: %v", err)
-		}
-	}
 
 	var profiles []string
-	if params.AutoSwitch {
-		profiles = profileList()
-		if params.Mode == "socks" {
-			filtered := profiles[:0]
-			for _, p := range profiles {
-				if !daemon.IsDaemonRunning(p) {
-					filtered = append(filtered, p)
-				}
-			}
-			profiles = filtered
-		}
-		if len(profiles) == 0 {
-			return nil, errors.New("нет доступных профилей")
-		}
-		if params.ProfileName != "" {
-			for i, p := range profiles {
-				if p == params.ProfileName {
-					profiles = append([]string{p}, append(profiles[:i], profiles[i+1:]...)...)
-					break
-				}
-			}
-		}
-	} else {
+	if !params.AutoSwitch {
 		if params.ProfileName == "" {
 			return nil, errors.New("профиль не указан")
 		}
@@ -386,17 +402,44 @@ func Connect(params ConnectParams, stdout io.Writer) (*ConnectResult, error) {
 
 	lastAttemptByDeviceID := make(map[string]time.Time)
 	const minRetryInterval = 5 * time.Second
+	const nextAttemptPause = 2 * time.Second
 
+	// profilesAttempted — сколько профилей демон уже пытался подключить:
+	// переход между кругами идёт через те же механизмы (лог, пауза,
+	// deviceID-троттлинг), что и между профилями внутри круга.
+	profilesAttempted := 0
+	lastProfile := params.ProfileName
+
+	// Autoswitch пересобирает список профилей на каждый круг, чтобы на
+	// ходу подхватывать enable/disable, смену priority и новые профили.
+	firstRound := true
 	for {
+		if params.AutoSwitch {
+			profiles = buildAutoswitchProfiles(params.ProfileName, params.Mode)
+			if len(profiles) == 0 {
+				if firstRound {
+					return nil, errors.New("нет доступных профилей")
+				}
+				log.Println("[!] Нет доступных enabled профилей, повтор через 5 секунд...")
+				if !waitAttemptPause(stopCh, 5*time.Second) {
+					writeDaemonState(daemon.PhaseStopping, "")
+					notifyStopped()
+					return &ConnectResult{Connected: false, Profile: params.ProfileName, Mode: params.Mode}, nil
+				}
+				continue
+			}
+			firstRound = false
+		}
 		for idx, currentProfile := range profiles {
 			select {
 			case <-stopCh:
+				writeDaemonState(daemon.PhaseStopping, "")
 				notifyStopped()
 				return &ConnectResult{Connected: false, Profile: currentProfile, Mode: params.Mode}, nil
 			default:
 			}
 
-			if params.AutoSwitch && idx > 0 {
+			if params.AutoSwitch && profilesAttempted > 0 {
 				prof, err := profile.LoadProfile(currentProfile)
 				if err == nil && prof.DeviceID != "" {
 					if lastAttempt, exists := lastAttemptByDeviceID[prof.DeviceID]; exists {
@@ -404,7 +447,7 @@ func Connect(params ConnectParams, stdout io.Writer) (*ConnectResult, error) {
 						if elapsed < minRetryInterval {
 							waitTime := minRetryInterval - elapsed
 							log.Printf("[*] Device ID %s использовался недавно, ждем %d секунд...",
-								prof.DeviceID[:8]+"...", int(waitTime.Seconds()))
+								shortDeviceID(prof.DeviceID)+"...", int(waitTime.Seconds()))
 							select {
 							case <-time.After(waitTime):
 							case <-stopCh:
@@ -416,9 +459,11 @@ func Connect(params ConnectParams, stdout io.Writer) (*ConnectResult, error) {
 				}
 			}
 
-			if idx > 0 {
+			if profilesAttempted > 0 {
 				log.Printf("\n[*] Переключение на профиль '%s'...", currentProfile)
 			}
+			profilesAttempted++
+			lastProfile = currentProfile
 
 			for {
 				if params.AutoSwitch {
@@ -428,7 +473,7 @@ func Connect(params ConnectParams, stdout io.Writer) (*ConnectResult, error) {
 					}
 				}
 
-				connected, wasResume, fatal := tryConnectProfile(
+				connected, wasResume, _ := tryConnectProfile(
 					currentProfile,
 					params.Workers, params.MTU, params.Hashes, params.DNS, params.CaptchaMode,
 					params.AutoSwitch, params.Mode, params.SocksPort, params.SocksUser, params.SocksPass,
@@ -436,8 +481,6 @@ func Connect(params ConnectParams, stdout io.Writer) (*ConnectResult, error) {
 					params.AutoSwitchTimeout,
 					sigCh, stopCh, cs.SolveChan(), sw.get(),
 					splitCfg,
-					!params.AutoSwitch,
-					params.AutoSwitch,
 					notifyStopped,
 					cs,
 					stdout,
@@ -453,13 +496,6 @@ func Connect(params ConnectParams, stdout io.Writer) (*ConnectResult, error) {
 					return &ConnectResult{Connected: true, Profile: currentProfile, Mode: params.Mode}, nil
 				}
 
-				if fatal && params.AutoSwitch {
-					log.Println("[ERROR] Критическая ошибка при настройке туннеля — авто-переключение остановлено.")
-					daemon.CleanupPidFile(daemonProfile)
-					config.RemoveSplitCfg(daemonProfile)
-					return &ConnectResult{Connected: false, Profile: currentProfile, Mode: params.Mode, Fatal: true}, nil
-				}
-
 				select {
 				case <-stopCh:
 					notifyStopped()
@@ -469,7 +505,11 @@ func Connect(params ConnectParams, stdout io.Writer) (*ConnectResult, error) {
 
 				if wasResume {
 					log.Printf("[*] Переподключение к профилю '%s' после resume...", currentProfile)
-					time.Sleep(2 * time.Second)
+					if !waitAttemptPause(stopCh, nextAttemptPause) {
+						writeDaemonState(daemon.PhaseStopping, "")
+						notifyStopped()
+						return &ConnectResult{Connected: false, Profile: currentProfile, Mode: params.Mode}, nil
+					}
 					continue
 				}
 
@@ -478,7 +518,11 @@ func Connect(params ConnectParams, stdout io.Writer) (*ConnectResult, error) {
 
 			if idx < len(profiles)-1 {
 				log.Printf("[!] Профиль '%s' не работает, пробуем следующий...", currentProfile)
-				time.Sleep(2 * time.Second)
+				if !waitAttemptPause(stopCh, nextAttemptPause) {
+					writeDaemonState(daemon.PhaseStopping, "")
+					notifyStopped()
+					return &ConnectResult{Connected: false, Profile: currentProfile, Mode: params.Mode}, nil
+				}
 			}
 		}
 
@@ -487,8 +531,16 @@ func Connect(params ConnectParams, stdout io.Writer) (*ConnectResult, error) {
 			return &ConnectResult{Connected: false, Profile: params.ProfileName, Mode: params.Mode}, nil
 		}
 
-		log.Println("[!] Все профили не работают, начинаем сначала...")
-		time.Sleep(5 * time.Second)
+		// Граница круга — такой же переход к следующему профилю, как внутри
+		// круга: та же строка лога, та же пауза, тот же троттлинг на
+		// следующей попытке (profilesAttempted > 0). Список при этом
+		// пересобирается в начале круга.
+		log.Printf("[!] Профиль '%s' не работает, пробуем следующий...", lastProfile)
+		if !waitAttemptPause(stopCh, nextAttemptPause) {
+			writeDaemonState(daemon.PhaseStopping, "")
+			notifyStopped()
+			return &ConnectResult{Connected: false, Profile: lastProfile, Mode: params.Mode}, nil
+		}
 	}
 }
 
@@ -497,6 +549,23 @@ type wireguardSplitConfig struct {
 	Domains []string
 	RawBl   string
 	RawFile string
+}
+
+// waitForRawConf ждёт появления RAWCONF в хранилище адаптера (или конца
+// попытки/демона). Возвращает false, если ожидание прервано.
+func waitForRawConf(attemptDone, stopCh <-chan struct{}, get func() string) bool {
+	for {
+		if strings.HasPrefix(get(), "RAWCONF:") {
+			return true
+		}
+		select {
+		case <-attemptDone:
+			return false
+		case <-stopCh:
+			return false
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
 }
 
 // rawTunOnce сериализует доставку TUN fd в go_client и применение
@@ -558,8 +627,6 @@ func tryConnectProfile(
 	captchaCh <-chan string,
 	switchProfileCh chan struct{},
 	splitCfg *wireguardSplitConfig,
-	shouldSetActive bool,
-	skipActiveProfileClear bool,
 	notifyStopped func(),
 	cs *captcha.CaptchaSocket,
 	stdout io.Writer,
@@ -573,11 +640,17 @@ func tryConnectProfile(
 ) (connected bool, wasResume bool, fatal bool) {
 	defer config.RemoveSplitCfg(profileName)
 
-	// Clean up PID file if connection fails
+	// Новая попытка: снимок Connecting без current (предыдущий профиль
+	// больше не числится активным, пока этот не подтвердится).
+	writeDaemonState(daemon.PhaseConnecting, "")
+
+	// Clean up PID file if connection fails. В autoswitch pidfile не
+	// трогаем: демон живёт через все попытки, файл нужен ls/sw на
+	// протяжении всей его жизни (снимает dm.Release() при выходе).
 	daemonProfile := daemonProfileName.Load().(string)
 	pidCleaned := false
 	defer func() {
-		if !pidCleaned && daemonProfile != "" {
+		if !pidCleaned && daemonProfile != "" && !autoSwitch {
 			daemon.CleanupPidFile(daemonProfile)
 		}
 	}()
@@ -586,9 +659,6 @@ func tryConnectProfile(
 	if err != nil {
 		notify.NotifyError(profileName, "Ошибка загрузки профиля")
 		log.Printf("[ERROR] Ошибка загрузки профиля '%s': %v", profileName, err)
-		if !skipActiveProfileClear {
-			config.ClearActiveProfile()
-		}
 		return false, false, false
 	}
 
@@ -623,12 +693,6 @@ func tryConnectProfile(
 		log.Printf("[КЛИЕНТ] Mode: raw IP (no WireGuard)")
 	}
 	log.Println("[КЛИЕНТ] ══════════════════════════════════════════════════")
-
-	if shouldSetActive {
-		if err := config.SetActiveProfile(profileName); err != nil {
-			log.Printf("[WARNING] Не удалось сохранить активный профиль: %v", err)
-		}
-	}
 
 	// Build go_client config
 	cfg := coreconfig.Config{
@@ -679,10 +743,7 @@ func tryConnectProfile(
 		internalPort, ferr := freeLoopbackPort()
 		if ferr != nil {
 			log.Printf("[ERROR] SOCKS frontend: %v", ferr)
-			if !skipActiveProfileClear {
-				config.ClearActiveProfile()
-			}
-			return false, false, autoSwitch
+			return false, false, false
 		}
 		cfg.SocksPort = internalPort
 		cfg.SocksBindAddr = "127.0.0.1"
@@ -700,10 +761,7 @@ func tryConnectProfile(
 			fmt.Fprintln(stdout, "[ERROR] SOCKS frontend:", ferr)
 			notify.NotifyError(profileName, "Ошибка запуска SOCKS")
 			log.Printf("[ERROR] SOCKS frontend: %v", ferr)
-			if !skipActiveProfileClear {
-				config.ClearActiveProfile()
-			}
-			return false, false, autoSwitch
+			return false, false, false
 		}
 		activeSocksFrontend.Store(frontend)
 		if cs != nil {
@@ -752,10 +810,7 @@ func tryConnectProfile(
 		fmt.Fprintln(stdout, "[ERROR] Ошибка запуска ядра:", err)
 		notify.NotifyError(profileName, "Ошибка запуска")
 		log.Printf("[ERROR] Ошибка запуска: %v", err)
-		if !skipActiveProfileClear {
-			config.ClearActiveProfile()
-		}
-		return false, false, autoSwitch
+		return false, false, false
 	}
 
 	log.Printf("[КЛИЕНТ] Ядро создано, go_client=%s", goClientBinary)
@@ -766,11 +821,13 @@ func tryConnectProfile(
 		fmt.Fprintln(stdout, "[ERROR] Ошибка старта ядра:", err)
 		notify.NotifyError(profileName, "Ошибка запуска")
 		log.Printf("[ERROR] Ошибка запуска: %v", err)
-		if !skipActiveProfileClear {
-			config.ClearActiveProfile()
-		}
-		return false, false, autoSwitch
+		return false, false, false
 	}
+	// Гарантированно останавливаем ребёнка на любом выходе попытки:
+	// без этого disconnected/workers_completed оставляли живой процесс
+	// и открытый TUN-fd, и следующий New() умирал на TUNSETIFF busy.
+	// Core.Stop идемпотентен, явные вызовы ниже безвредны.
+	defer c.Stop()
 
 	log.Printf("[КЛИЕНТ] Ядро запущено, событий канал=%p", events)
 	fmt.Fprintln(stdout, "[OK] Ядро запущено, ожидание событий...")
@@ -818,46 +875,49 @@ func tryConnectProfile(
 			return c.ApplyRawTUNConfig(ip, dnsCSV, mtu, turnIPs, bypassDomains, tunFd)
 		})
 	}
+	attemptDone := make(chan struct{})
+	defer close(attemptDone)
 	if mode == "raw" {
 		go func() {
-			select {
-			case <-time.After(5 * time.Second):
-				sentNow, err := sendTunFdOnce()
-				if err != nil {
-					log.Printf("[CORE] Proactive SendTunFD не удался: %v", err)
-					return
-				}
-				if sentNow {
-					log.Printf("[CORE] Proactive SendTunFD: event-driven path не сработал, пробуем явно")
-				}
-				// Пробуем применить RAWCONF даже если событие не дошло
-				conf := c.GetRawConf()
-				if !strings.HasPrefix(conf, "RAWCONF:") {
-					return
-				}
-				parts := strings.Split(strings.TrimPrefix(conf, "RAWCONF:"), "|")
-				if len(parts) != 3 {
-					return
-				}
-				ip, dnsCSV := parts[0], parts[1]
-				mtu := 1280
-				if n, err := strconv.Atoi(parts[2]); err == nil && n > 0 {
-					mtu = n
-				}
-				applied, err := applyRawOnce(ip, dnsCSV, mtu, c.GetTurnIPs())
-				if err != nil {
-					log.Printf("[CORE] Proactive ApplyRawTUNConfig не удался: %v", err)
-					return
-				}
-				if applied {
-					log.Printf("[CORE] Proactive ApplyRawTUNConfig успешно, IP=%s, MTU=%d", ip, mtu)
-					c.EmitRunning()
-					if timeout != nil {
-						timeout.Stop()
-					}
-				}
-			case <-stopCh:
+			// Слушатель ребёнка (recvTunFD) появляется только после RAWCONF:
+			// слепой dial до этого гарантированно ловит ECONNREFUSED и
+			// шумит ложной ошибкой при медленном хендшейке.
+			if !waitForRawConf(attemptDone, stopCh, c.GetRawConf) {
 				return
+			}
+			sentNow, err := sendTunFdOnce()
+			if err != nil {
+				log.Printf("[CORE] Proactive SendTunFD не удался: %v", err)
+				return
+			}
+			if sentNow {
+				log.Printf("[CORE] Proactive SendTunFD: event-driven path не сработал, пробуем явно")
+			}
+			// Пробуем применить RAWCONF даже если событие не дошло
+			conf := c.GetRawConf()
+			if !strings.HasPrefix(conf, "RAWCONF:") {
+				return
+			}
+			parts := strings.Split(strings.TrimPrefix(conf, "RAWCONF:"), "|")
+			if len(parts) != 3 {
+				return
+			}
+			ip, dnsCSV := parts[0], parts[1]
+			mtu := 1280
+			if n, err := strconv.Atoi(parts[2]); err == nil && n > 0 {
+				mtu = n
+			}
+			applied, err := applyRawOnce(ip, dnsCSV, mtu, c.GetTurnIPs())
+			if err != nil {
+				log.Printf("[CORE] Proactive ApplyRawTUNConfig не удался: %v", err)
+				return
+			}
+			if applied {
+				log.Printf("[CORE] Proactive ApplyRawTUNConfig успешно, IP=%s, MTU=%d", ip, mtu)
+				c.EmitRunning()
+				if timeout != nil {
+					timeout.Stop()
+				}
 			}
 		}()
 	}
@@ -886,15 +946,9 @@ func tryConnectProfile(
 			log.Println("[!] Таймаут подключения")
 			notify.NotifyError(profileName, "Таймаут подключения")
 			c.Stop()
-			if !skipActiveProfileClear {
-				config.ClearActiveProfile()
-			}
 			return false, false, false
 		case <-stopCh:
 			c.Stop()
-			if !skipActiveProfileClear {
-				config.ClearActiveProfile()
-			}
 			// Уведомление об отключении отправляет внешний цикл демона
 			// при выходе по stopCh (notifyStopped, идемпотентно).
 			return false, false, false
@@ -904,13 +958,10 @@ func tryConnectProfile(
 			return false, false, false
 		case ev, ok := <-events:
 			if !ok {
-				if !skipActiveProfileClear {
-					// go_client умер спонтанно; демон сейчас завершится.
-					// notifyStopped идемпотентен: если одновременно пришёл
-					// stopCh, второго уведомления не будет.
-					notifyStopped()
-					config.ClearActiveProfile()
-				}
+				// go_client умер спонтанно; демон сейчас завершится.
+				// notifyStopped идемпотентен: если одновременно пришёл
+				// stopCh, второго уведомления не будет.
+				notifyStopped()
 				return false, false, false
 			}
 
@@ -925,16 +976,9 @@ func tryConnectProfile(
 						pidCleaned = true
 						log.Println("[OK] Туннель активен")
 					}
-					if autoSwitch {
-						if err := config.SetAutoswitchCurrentProfile(profileName); err != nil {
-							log.Printf("[WARNING] Не удалось сохранить текущий профиль autoswitch: %v", err)
-						}
-					}
+					writeDaemonState(daemon.PhaseRunning, profileName)
 				case "disconnected":
 					log.Println("[*] Отключено")
-					if !skipActiveProfileClear {
-						config.ClearActiveProfile()
-					}
 					return false, false, false
 				}
 			case coreconfig.EventLog:
@@ -946,18 +990,12 @@ func tryConnectProfile(
 					notify.NotifyError(profileName, ev.Message)
 					log.Printf("[!] %s", ev.Message)
 					c.Stop()
-					if !skipActiveProfileClear {
-						config.ClearActiveProfile()
-					}
 					return false, false, false
 				} else if strings.Contains(ev.Message, "WRAP_AUTH_TIMEOUT") {
 					log.Printf("[!] %s", ev.Message)
 					log.Printf("[!] Подсказка: попробуйте добавить флаг -notls (прямой режим без DTLS)")
 					log.Printf("[!] Или проверьте, что сервер поддерживает DTLS рукопожатие на указанном порту")
 					c.Stop()
-					if !skipActiveProfileClear {
-						config.ClearActiveProfile()
-					}
 					return false, false, false
 				} else {
 					fmt.Println(ev.Message)
@@ -999,11 +1037,13 @@ func tryConnectProfile(
 								log.Printf("[ERROR] TUN fd is nil")
 								continue
 							}
-							log.Printf("[CORE] Используем существующий TUN fd=%d", tunFd.Fd())
+							log.Printf("[CORE] Используем существующий TUN fd")
 
 							// Отправляем TUN fd в go_client через unix сокет (SCM_RIGHTS)
 							// go_client ждёт fd через recvTunFD() после получения RAWCONF
-							log.Printf("[CONNECT] Calling SendTunFD fd=%d", tunFd.Fd())
+							// (Номер fd в логах не печатаем: os.File.Fd() переводит
+							// pollable fd в blocking-режим у обеих копий дескриптора.)
+							log.Printf("[CONNECT] Calling SendTunFD")
 							sentNow, err := sendTunFdOnce()
 							if err != nil {
 								notify.NotifyError(profileName, "Не удалось передать TUN fd в go_client")
@@ -1011,9 +1051,9 @@ func tryConnectProfile(
 								continue
 							}
 							if sentNow {
-								log.Printf("[CORE] TUN fd=%d отправлен в go_client", tunFd.Fd())
+								log.Printf("[CORE] TUN fd отправлен в go_client")
 							} else {
-								log.Printf("[CORE] TUN fd=%d уже отправлен proactive-путём", tunFd.Fd())
+								log.Printf("[CORE] TUN fd уже отправлен proactive-путём")
 							}
 
 							// Даже если fd доставил proactive-путь, конфиг применяем здесь:
@@ -1039,10 +1079,7 @@ func tryConnectProfile(
 								notify.NotifyError(profileName, "Туннель не работает")
 								log.Printf("[ERROR] Туннель не работает: %v", err)
 								c.Stop()
-								if !skipActiveProfileClear {
-									config.ClearActiveProfile()
-								}
-								return false, false, autoSwitch
+								return false, false, false
 							}
 							log.Println("[OK] Туннель работает корректно")
 							log.Println("[*] Весь трафик теперь идет через VPN")
@@ -1051,11 +1088,6 @@ func tryConnectProfile(
 								_ = config.WriteSplitCfg(profileName, splitCfg.RawBl, splitCfg.RawFile, splitCfg.Domains, wireguard.SplitRoutes())
 							}
 
-							if autoSwitch {
-								if err := config.SetAutoswitchCurrentProfile(profileName); err != nil {
-									log.Printf("[WARNING] Не удалось сохранить текущий профиль autoswitch: %v", err)
-								}
-							}
 							notify.NotifyConnected(profileName, mode, int32(workers))
 
 							if timeout != nil {
@@ -1090,11 +1122,6 @@ func tryConnectProfile(
 							_ = config.WriteSplitCfg(profileName, splitCfg.RawBl, splitCfg.RawFile, splitCfg.Domains, wireguard.SplitRoutes())
 						}
 
-						if autoSwitch {
-							if err := config.SetAutoswitchCurrentProfile(profileName); err != nil {
-								log.Printf("[WARNING] Не удалось сохранить текущий профиль autoswitch: %v", err)
-							}
-						}
 						notify.NotifyConnected(profileName, mode, int32(workers))
 
 						if timeout != nil {
@@ -1107,10 +1134,7 @@ func tryConnectProfile(
 					}
 				} else if ev.Name == "workers_completed" {
 					log.Println("[*] All workers completed")
-					if !skipActiveProfileClear {
-						notifyStopped()
-						config.ClearActiveProfile()
-					}
+					notifyStopped()
 					return false, false, false
 				}
 			case coreconfig.EventStats:
@@ -1129,13 +1153,10 @@ func tryConnectProfile(
 		case <-suspendCh:
 			log.Println("\n[*] Обнаружен resume, переподключение...")
 			c.Stop()
-			if !skipActiveProfileClear {
-				// Демон продолжает работать (reconnect после resume),
-				// поэтому async-уведомление безопасно и не тормозит
-				// переподключение.
-				notify.NotifyDisconnected(profileName, mode)
-				config.ClearActiveProfile()
-			}
+			// Демон продолжает работать (reconnect после resume),
+			// поэтому async-уведомление безопасно и не тормозит
+			// переподключение.
+			notify.NotifyDisconnected(profileName, mode)
 			return false, true, false
 		}
 	}
@@ -1152,26 +1173,75 @@ func setVkAuthNotified(profileName string) {
 	vkAuthNotifiedMap.Store(profileName, true)
 }
 
-func profileList() []string {
-	configDir := config.ConfigDir()
-	var names []string
+// waitAttemptPause — общая пауза между попытками: и между профилями
+// внутри круга, и на границе кругов, и перед resume-повтором. Прерывается
+// остановкой демона; false означает «демон останавливается».
+func waitAttemptPause(stopCh <-chan struct{}, d time.Duration) bool {
+	select {
+	case <-time.After(d):
+		return true
+	case <-stopCh:
+		return false
+	}
+}
 
-	readFromDir := func(dir string) {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			return
-		}
-		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-				continue
-			}
-			names = append(names, strings.TrimSuffix(e.Name(), ".json"))
+func shortDeviceID(id string) string {
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
+}
+
+// buildAutoswitchProfiles собирает очередь autoswitch на очередной круг:
+// только enabled, по приоритету (см. profile.ListEnabledByPriority).
+// Явный стартовый профиль идёт первым, даже если он отключён; в socks-
+// режиме отдельно запущенные профили по-прежнему исключаются.
+func buildAutoswitchProfiles(startProfile, mode string) []string {
+	profiles := profile.ListEnabledByPriority()
+
+	startEnabled := false
+	for _, p := range profiles {
+		if p == startProfile {
+			startEnabled = true
+			break
 		}
 	}
 
-	readFromDir(filepath.Join(configDir, "profiles"))
-	readFromDir(filepath.Join(configDir, "ro-profiles"))
-	return names
+	if mode == "socks" {
+		filtered := profiles[:0]
+		for _, p := range profiles {
+			if !daemon.IsDaemonRunning(p) {
+				filtered = append(filtered, p)
+			}
+		}
+		profiles = filtered
+	}
+
+	if startProfile == "" {
+		return profiles
+	}
+	if pinned, ok := pinProfileFirst(profiles, startProfile); ok {
+		return pinned
+	}
+	if !startEnabled {
+		// Отключён (нет в enabled-списке), но существует на диске: явный
+		// запрос пользователя важнее disable. Если же профиль был
+		// enabled, но отфильтрован выше как уже запущенный (socks),
+		// насильно его не возвращаем.
+		if _, err := os.Stat(profile.ProfilePath(startProfile)); err == nil {
+			return append([]string{startProfile}, profiles...)
+		}
+	}
+	return profiles
+}
+
+func pinProfileFirst(profiles []string, name string) ([]string, bool) {
+	for i, p := range profiles {
+		if p == name {
+			return append([]string{p}, append(profiles[:i], profiles[i+1:]...)...), true
+		}
+	}
+	return profiles, false
 }
 
 func checkTunRawCapabilities(mode string) {
@@ -1242,57 +1312,86 @@ func waitForSocket(path string, timeout time.Duration) error {
 // tailLogLines is how many last lines tailLogFile shows before following.
 const tailLogLines = 40
 
-// readLastLines prints the last n lines of the file in correct order.
-func readLastLines(path string, n int) {
-	data, err := os.ReadFile(path)
+func sleepOrStop(stop <-chan struct{}, d time.Duration) bool {
+	if stop == nil {
+		time.Sleep(d)
+		return true
+	}
+	select {
+	case <-time.After(d):
+		return true
+	case <-stop:
+		return false
+	}
+}
+
+// followLogFile печатает последние initialLines строк файла и дальше
+// следует за дозаписью потоком байтов (частичные строки не придерживаются).
+// Обрезка файла новой сессией демона обнаруживается по размеру на EOF:
+// чтение продолжается с начала обрезанного файла, а не ждёт, пока он
+// вырастет до прежнего офсета. Возврат — по закрытию stop (nil — никогда).
+func followLogFile(path string, out io.Writer, initialLines int, stop <-chan struct{}) {
+	var file *os.File
+	for file == nil {
+		f, err := os.Open(path)
+		if err == nil {
+			file = f
+			break
+		}
+		if !sleepOrStop(stop, 500*time.Millisecond) {
+			return
+		}
+	}
+	defer file.Close()
+
+	data, err := io.ReadAll(file)
 	if err != nil {
 		return
 	}
-	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
-	if len(lines) > n {
-		lines = lines[len(lines)-n:]
+	if initialLines > 0 && len(data) > 0 {
+		lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+		if len(lines) > initialLines {
+			lines = lines[len(lines)-initialLines:]
+		}
+		for _, l := range lines {
+			fmt.Fprintln(out, l)
+		}
 	}
-	for _, l := range lines {
-		fmt.Println(l)
+	offset := int64(len(data))
+
+	reader := bufio.NewReader(file)
+	buf := make([]byte, 4096)
+	for {
+		n, rerr := reader.Read(buf)
+		if n > 0 {
+			if _, werr := out.Write(buf[:n]); werr != nil {
+				return
+			}
+			offset += int64(n)
+		}
+		if rerr == nil {
+			continue
+		}
+		if rerr != io.EOF {
+			return
+		}
+		// EOF: буфер ридера пуст, физический офсет файла равен offset.
+		if info, serr := file.Stat(); serr == nil && info.Size() < offset {
+			if _, serr := file.Seek(0, io.SeekStart); serr != nil {
+				return
+			}
+			reader.Reset(file)
+			offset = 0
+			continue
+		}
+		if !sleepOrStop(stop, 200*time.Millisecond) {
+			return
+		}
 	}
 }
 
 func tailLogFile(path string) {
-	// Show the tail of what is already there, then follow new output.
-	printedOnce := false
-	for {
-		file, err := os.Open(path)
-		if err != nil {
-			time.Sleep(500 * time.Millisecond)
-			continue
-		}
-		if !printedOnce {
-			file.Close()
-			readLastLines(path, tailLogLines)
-			printedOnce = true
-			continue
-		}
-		// Follow from the current end of file
-		_, err = file.Seek(0, io.SeekEnd)
-		if err != nil {
-			file.Close()
-			time.Sleep(500 * time.Millisecond)
-			continue
-		}
-		reader := bufio.NewReader(file)
-		for {
-			line, err := reader.ReadString('\n')
-			if err != nil {
-				if err == io.EOF {
-					time.Sleep(200 * time.Millisecond)
-					continue
-				}
-				file.Close()
-				break
-			}
-			fmt.Print(line)
-		}
-	}
+	followLogFile(path, os.Stdout, tailLogLines, nil)
 }
 
 func newSwitchProfileSignal() *switchProfileSignal {
@@ -1344,25 +1443,5 @@ func testRawConnectivity() error {
 }
 
 func TailLogFile(path string) {
-	for {
-		file, err := os.Open(path)
-		if err != nil {
-			time.Sleep(500 * time.Millisecond)
-			continue
-		}
-		file.Seek(0, io.SeekEnd)
-		reader := bufio.NewReader(file)
-		for {
-			line, err := reader.ReadString('\n')
-			if err != nil {
-				if err == io.EOF {
-					time.Sleep(200 * time.Millisecond)
-					continue
-				}
-				file.Close()
-				break
-			}
-			fmt.Print(line)
-		}
-	}
+	followLogFile(path, os.Stdout, 0, nil)
 }
