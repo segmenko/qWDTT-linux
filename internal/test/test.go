@@ -19,6 +19,7 @@ import (
 	"github.com/qwdtt/qwdtt/internal/config"
 	coreconfig "github.com/qwdtt/qwdtt/internal/core/config"
 	corewireproxy "github.com/qwdtt/qwdtt/internal/core/wireproxy"
+	"github.com/qwdtt/qwdtt/internal/daemon"
 	"github.com/qwdtt/qwdtt/internal/profile"
 	"github.com/qwdtt/qwdtt/internal/subscription"
 	"github.com/qwdtt/qwdtt/internal/utils"
@@ -159,7 +160,7 @@ func Test(args []string, stdout io.Writer) error {
 
 	// Expand group members
 	if group != "" {
-		members := profilesInGroup(group)
+		members := profile.NamesInGroup(group)
 		if len(members) == 0 {
 			fmt.Fprintf(stdout, "Нет профилей в группе '%s'\n", group)
 			return nil
@@ -175,19 +176,28 @@ func Test(args []string, stdout io.Writer) error {
 		}
 	}
 
-	targetProfiles = expandProfileMasks(targetProfiles)
+	{
+		expanded, unmatched := profile.ExpandProfileMasks(targetProfiles)
+		for _, m := range unmatched {
+			fmt.Printf("[!] нет профилей по маске '%s'\n", m)
+		}
+		targetProfiles = expanded
+	}
 
+	if normalized, ok := coreconfig.NormalizeMode(mode); ok {
+		mode = normalized
+	}
 	if mode != "tun" && mode != "raw" && mode != "socks" {
 		return fmt.Errorf("недопустимый режим: %s (доступные: tun, socks, raw)", mode)
 	}
 
 	if len(args) == 0 {
 		if ro {
-			targetProfiles = listReadOnlyProfileNames()
+			targetProfiles = profile.ListReadOnlyProfileNames()
 		} else if sub {
 			targetProfiles = profilesInAllSubscriptions()
 		} else {
-			targetProfiles = listAllProfileNames()
+			targetProfiles = profile.ListAllProfileNames()
 		}
 
 		if testEnabled {
@@ -281,6 +291,19 @@ func Test(args []string, stdout io.Writer) error {
 	return nil
 }
 
+// acquireTestKernelLock берёт kernel-lock на время теста в tun/raw:
+// тест применяет конфиг на те же интерфейсы, что и живой демон.
+func acquireTestKernelLock(mode string) (func(), bool) {
+	if mode != "tun" && mode != "raw" {
+		return func() {}, true
+	}
+	release, ok, err := daemon.AcquireKernelLock()
+	if err != nil || !ok {
+		return nil, false
+	}
+	return release, true
+}
+
 // testProfile tests a single profile by name.
 func testProfile(name string, timeout time.Duration, mode string, socksPort int, socksUser, socksPass string, pubFlag bool, socksListenAddr string, transport string) TestResult {
 	origLogOutput := log.Writer()
@@ -304,6 +327,17 @@ func testProfile(name string, timeout time.Duration, mode string, socksPort int,
 		fmt.Printf("  → FAIL\n\n")
 		return result
 	}
+
+	releaseKernel, locked := acquireTestKernelLock(mode)
+	if !locked {
+		result.Error = "kernel mode busy (daemon запущен)"
+		fmt.Printf("  [✗] VKAuth (kernel уже занят другим демоном)\n")
+		fmt.Printf("  [✗] Connect\n")
+		fmt.Printf("  [✗] InternetCheck (n/a)\n")
+		fmt.Printf("  → FAIL\n\n")
+		return result
+	}
+	defer releaseKernel()
 
 	prof, err := profile.LoadProfile(name)
 	if err != nil {
@@ -534,6 +568,17 @@ func testProfileFromLink(link utils.WdttLink, timeout time.Duration, mode string
 	}
 
 	fmt.Printf("=== Testing: %s ===\n", linkStr)
+
+	releaseKernel, locked := acquireTestKernelLock(mode)
+	if !locked {
+		result.Error = "kernel mode busy (daemon запущен)"
+		fmt.Printf("  [✗] VKAuth (kernel уже занят другим демоном)\n")
+		fmt.Printf("  [✗] Connect\n")
+		fmt.Printf("  [✗] InternetCheck (n/a)\n")
+		fmt.Printf("  → FAIL\n\n")
+		return result
+	}
+	defer releaseKernel()
 
 	deviceID := config.GetOrCreateDeviceID()
 
@@ -789,114 +834,8 @@ func getProfilePriority(name string) int {
 	return prof.Priority
 }
 
-func profilesInGroup(group string) []string {
-	configDir := config.ConfigDir()
-	var names []string
-
-	readFromDir := func(dir string) {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			return
-		}
-		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-				continue
-			}
-			name := strings.TrimSuffix(e.Name(), ".json")
-			prof, err := profile.LoadProfile(name)
-			if err != nil {
-				continue
-			}
-			for _, g := range prof.Groups {
-				if g == group {
-					names = append(names, name)
-					break
-				}
-			}
-		}
-	}
-
-	readFromDir(filepathJoin(configDir, "profiles"))
-	readFromDir(filepathJoin(configDir, "ro-profiles"))
-	sort.Strings(names)
-	return names
-}
-
 func profilesInAllSubscriptions() []string {
 	return subscription.ProfilesInAllSubscriptions()
-}
-
-func expandProfileMasks(names []string) []string {
-	all := listAllProfileNames()
-	var out []string
-	seen := make(map[string]bool)
-	add := func(n string) {
-		if n == "" || seen[n] {
-			return
-		}
-		seen[n] = true
-		out = append(out, n)
-	}
-	for _, n := range names {
-		if strings.HasPrefix(n, "wdtt://") || strings.HasPrefix(n, "qwdtt://") {
-			add(n)
-			continue
-		}
-		if strings.ContainsAny(n, "*?[") {
-			matched := false
-			for _, p := range all {
-				if ok, _ := filepathMatch(n, p); ok {
-					add(p)
-					matched = true
-				}
-			}
-			if !matched {
-				fmt.Printf("[!] нет профилей по маске '%s'\n", n)
-			}
-		} else {
-			add(n)
-		}
-	}
-	return out
-}
-
-func listAllProfileNames() []string {
-	configDir := config.ConfigDir()
-	var names []string
-
-	readFromDir := func(dir string) {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			return
-		}
-		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-				continue
-			}
-			names = append(names, strings.TrimSuffix(e.Name(), ".json"))
-		}
-	}
-
-	readFromDir(filepathJoin(configDir, "profiles"))
-	readFromDir(filepathJoin(configDir, "ro-profiles"))
-	return names
-}
-
-func listReadOnlyProfileNames() []string {
-	configDir := config.ConfigDir()
-	roDir := filepathJoin(configDir, "ro-profiles")
-	entries, err := os.ReadDir(roDir)
-	if err != nil {
-		return nil
-	}
-	var names []string
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-			continue
-		}
-		names = append(names, strings.TrimSuffix(e.Name(), ".json"))
-	}
-	return names
 }
 
 func coreIsDaemonRunning(name string) bool {
@@ -962,31 +901,6 @@ func applyWGConfig(conf string, turnIPs []string) error {
 	_ = conf
 	_ = turnIPs
 	return nil
-}
-
-// filepathJoin is a helper to join paths.
-func filepathJoin(a, b string) string {
-	if strings.HasSuffix(a, "/") {
-		return a + b
-	}
-	return a + "/" + b
-}
-
-// filepathMatch is a simple glob match.
-func filepathMatch(pattern, name string) (bool, error) {
-	// Simple implementation - exact match or glob
-	if pattern == name {
-		return true, nil
-	}
-	// Basic wildcard support
-	if strings.Contains(pattern, "*") {
-		// Very simple: match prefix before * and suffix after *
-		parts := strings.SplitN(pattern, "*", 2)
-		if len(parts) == 2 {
-			return strings.HasPrefix(name, parts[0]) && strings.HasSuffix(name, parts[1]), nil
-		}
-	}
-	return false, nil
 }
 
 // Generate a random hex string for testing

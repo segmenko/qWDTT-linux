@@ -319,6 +319,16 @@ func ApplySubscription(subName, url string) (created []string, removed []string,
 
 	subName = sub.SubscriptionName
 
+	// Снапшот приоритетов до удаления: пересозданные профили с теми же
+	// именами должны сохранить прежний приоритет (ручная настройка
+	// edit --priority иначе теряется при каждом обновлении подписки).
+	oldPriorities := make(map[string]int)
+	for _, oldName := range sub.Profiles {
+		if p, err := profile.LoadProfile(oldName); err == nil {
+			oldPriorities[oldName] = p.Priority
+		}
+	}
+
 	for _, oldName := range sub.Profiles {
 		if p, lerr := profile.LoadProfile(oldName); lerr == nil && p.Subscription == subName {
 			if err := os.Remove(profile.ProfilePath(oldName)); err == nil {
@@ -366,6 +376,10 @@ func ApplySubscription(subName, url string) (created []string, removed []string,
 					break
 				}
 			}
+		}
+
+		if prio, ok := oldPriorities[finalName]; ok {
+			prof.Priority = prio
 		}
 
 		if err := profile.SaveProfile(finalName, prof); err != nil {

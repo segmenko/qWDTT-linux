@@ -23,7 +23,7 @@ internal/
     raw/                   # Raw TUN, MSS clamping
     net/                   # Bypass router (домены/CIDR)
     wireproxy/             # WireGuard через wireproxy + SOCKS5
-  config/                  # Пути/конфиг (config dir, device_id, split-cfg, active profile)
+  config/                  # Пути/конфиг (config dir, device_id, split-cfg); состояние демонов — internal/daemon (state.go: снимок + resolver + kernel-lock)
   profile/                 # Профили (load/save/enable/rename)
   subscription/            # Подписки
   daemon/                  # Демон, pid/log/socket, сигналы
@@ -95,6 +95,8 @@ go test ./...
 Версию менять согласованно там, где она реально задана: `cmd/qwdtt/main.go` (`const version`), строка debug в `cmd/qwdtt/commands.go`, проверка в `cmd/qwdtt/main_test.go`, `flake.nix`, `modules/nixos/default.nix`, `README.md` (ссылки релиза). Не трогать `vendor/` и unrelated числа.
 
 ## Ограничения / инварианты
+- **Агенту НИКОГДА нельзя использовать connect режимов TUN/TAP (`tun`/`raw`)**: не запускать `qwdtt connect/con -mode tun|raw` (и любые эквиваленты, поднимающие реальные TUN-интерфейсы и маршруты), в том числе для проверки, отладки и «песочниц» — это меняет сеть хоста и может оборвать рабочее соединение пользователя. Проверка подключения агентом — только юнит-тесты и чтение логов/состояния; живые connect в tun/raw выполняет только пользователь.
+- **Проверки сети — только логи и прочее чтение, без действующего режима сети**: не использовать для проверок текущую сетевую конфигурацию/режим работы хоста. Разрешены только чтение логов, файлов состояния, списка процессов и просмотр состояния сети без изменений (`ip route/link show` и аналоги); запрещены действия, меняющие сеть или её использование: `connect`/`disconnect`/`switch`/`test` против живых интерфейсов, правки маршрутов/nftables/sysctl, трафик через туннель в качестве проверки, остановка/убийство демонов пользователя.
 - Linux-only; Windows-специфичного кода нет.
 - `tun/raw` требуют `cap_net_admin`.
 - Одновременно активен один профиль в `tun/raw`; autoswitch работает в рамках одного режима.

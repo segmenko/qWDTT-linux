@@ -15,13 +15,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 
 	"github.com/qwdtt/qwdtt/internal/config"
 	coreraw "github.com/qwdtt/qwdtt/internal/core/raw"
@@ -403,6 +403,9 @@ func TeardownTunnelRoutes() {
 	for _, cidr := range []string{"0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"} {
 		_, dst, _ := net.ParseCIDR(cidr)
 		_ = netlink.RouteDel(&netlink.Route{Dst: dst})
+		// v6 CIDR-ы могли стоять как unreachable-blackhole (туннель
+		// без IPv6) — пробуем снести и с явным rtm_type.
+		_ = netlink.RouteDel(&netlink.Route{Dst: dst, Type: unix.RTN_UNREACHABLE})
 	}
 }
 
@@ -473,8 +476,10 @@ func SplitDomains(raw string) []string {
 func ReloadSplitRoutes(mode, blRaw, daemonProfile, newFile string) (string, error) {
 	profile := daemonProfile
 	if daemonProfile == "autoswitch" {
-		profile = config.GetAutoswitchCurrentProfile()
-		if profile == "" {
+		if res := daemon.ResolveState("autoswitch"); res.State != nil {
+			profile = res.State.CurrentProfile
+		}
+		if profile == "" || profile == "autoswitch" {
 			return "", fmt.Errorf("autoswitch is active, but no current profile is connected")
 		}
 	}
@@ -617,6 +622,8 @@ func TestWGConnectivity() error {
 // ProfileDetail describes a running daemon profile.
 type ProfileDetail struct {
 	Mode             string
+	Phase            string // starting|connecting|running|stopping; "" у legacy-демонов
+	CurrentProfile   string // autoswitch: текущий подпрофиль (только в running)
 	SocksPort        int
 	PID              int
 	BlackList        string
@@ -631,7 +638,10 @@ func GetRunningProfileDetails() map[string]*ProfileDetail {
 	return getRunningProfileDetails()
 }
 
-// getRunningProfileDetails returns running daemon profiles by scanning PID files.
+// getRunningProfileDetails возвращает запущенных демонов через
+// daemon.ResolveState: снимок состояния первичен, STATUS-сокет — только
+// обогащение для legacy-демонов без снимка. Недоступный сокет больше не
+// означает выдуманный режим "tun".
 func getRunningProfileDetails() map[string]*ProfileDetail {
 	running := make(map[string]*ProfileDetail)
 	dir := daemon.PidFilesDir()
@@ -639,39 +649,46 @@ func getRunningProfileDetails() map[string]*ProfileDetail {
 	if err != nil {
 		return running
 	}
+	seen := make(map[string]bool)
+	var names []string
 	for _, entry := range entries {
-		name := entry.Name()
-		if !strings.HasSuffix(name, ".pid") {
+		fn := entry.Name()
+		if !strings.HasPrefix(fn, "qwdtt-") {
 			continue
 		}
-		if !strings.HasPrefix(name, "qwdtt-") {
+		var profile string
+		switch {
+		case strings.HasSuffix(fn, ".state.json"):
+			profile = strings.TrimSuffix(strings.TrimPrefix(fn, "qwdtt-"), ".state.json")
+		case strings.HasSuffix(fn, ".pid"):
+			profile = strings.TrimSuffix(strings.TrimPrefix(fn, "qwdtt-"), ".pid")
+		default:
 			continue
 		}
-		profile := strings.TrimSuffix(name, ".pid")
-		profile = strings.TrimPrefix(profile, "qwdtt-")
-		if profile == "" {
+		if profile == "" || seen[profile] {
 			continue
 		}
-		pid, err := strconv.Atoi(strings.TrimSpace(readPidFile(daemon.PidFilePath(profile))))
-		if err != nil {
+		seen[profile] = true
+		names = append(names, profile)
+	}
+	for _, profile := range names {
+		resolved := daemon.ResolveState(profile)
+		if resolved.Status == daemon.StatusAbsent || resolved.Status == daemon.StatusStale {
 			continue
 		}
-		if !isProcessAlive(pid) {
-			continue
+		d := &ProfileDetail{PID: resolved.PID}
+		if resolved.State != nil {
+			d.Mode = resolved.State.Mode
+			d.Phase = string(resolved.State.Phase)
+			d.CurrentProfile = resolved.State.CurrentProfile
+			d.SocksPort = resolved.State.SocksPort
+		} else if sd := queryDaemonStatus(daemon.SocketPath(profile), 2*time.Second); sd != nil {
+			// Legacy-демон без снимка: режим/порт добираем из сокета,
+			// фазу не выдумываем.
+			d.Mode = sd.Mode
+			d.SocksPort = sd.SocksPort
 		}
-		running[profile] = &ProfileDetail{
-			Mode:      "tun",
-			SocksPort: 0,
-			PID:       pid,
-		}
-		// Ask the daemon for its real mode and SOCKS5 port (socks/raw).
-		if d := queryDaemonStatus(daemon.SocketPath(profile), 2*time.Second); d != nil {
-			running[profile] = &ProfileDetail{
-				Mode:      d.Mode,
-				SocksPort: d.SocksPort,
-				PID:       pid,
-			}
-		}
+		running[profile] = d
 		bl, blFile, splitRoutes, blMtime, applied := config.ReadSplitCfgFull(profile)
 		running[profile].BlackList = bl
 		running[profile].BlackListFile = blFile

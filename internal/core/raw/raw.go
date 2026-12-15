@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/nftables"
 	"github.com/google/nftables/expr"
@@ -32,7 +33,37 @@ var rawNetworking struct {
 	mssSet bool
 }
 
+const (
+	tunBusyRetries  = 25
+	tunBusyInterval = 200 * time.Millisecond
+)
+
+// CreateRawTUN создаёт TUN-устройство, с ограниченным retry на EBUSY:
+// предыдущий go_client может ещё освобождать устройство при переключении.
 func CreateRawTUN(name string) (*os.File, error) {
+	return createRawTUNRetry(name, tunBusyRetries, tunBusyInterval, tryCreateRawTUN)
+}
+
+func createRawTUNRetry(name string, attempts int, interval time.Duration, once func(string) (*os.File, error)) (*os.File, error) {
+	var err error
+	for i := 0; i < attempts; i++ {
+		var f *os.File
+		f, err = once(name)
+		if err == nil {
+			return f, nil
+		}
+		if !errors.Is(err, unix.EBUSY) {
+			return nil, err
+		}
+		if i == attempts-1 {
+			break
+		}
+		time.Sleep(interval)
+	}
+	return nil, fmt.Errorf("%w (устройство занято: возможно, остался go_client от прошлого демона — проверьте pgrep -af __GO_CLIENT_CHILD__)", err)
+}
+
+func tryCreateRawTUN(name string) (*os.File, error) {
 	nfd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open /dev/net/tun: %w", err)
@@ -125,6 +156,22 @@ func SetupRawTUN(name, addr string, mtu int) error {
 			}
 			added = append(added, cidr)
 		}
+		// Туннель v4-only: IPv6 не возим. Без blackhole приложения уходят
+		// в физический RA-default ::/0, который в ряде сетей мёртв, и
+		// висят до таймаута. unreachable даёт мгновенный отказ и быстрый
+		// fallback на v4; более специфичные маршруты (connected, ::1,
+		// bypass /128) при этом не страдают.
+		for _, cidr := range []string{"::/1", "8000::/1"} {
+			_, dst, perr := net.ParseCIDR(cidr)
+			if perr != nil {
+				continue
+			}
+			r := &netlink.Route{Dst: dst, Type: unix.RTN_UNREACHABLE}
+			if err := netlink.RouteAdd(r); err != nil && !os.IsExist(err) {
+				return fmt.Errorf("route add %s unreachable: %w", cidr, err)
+			}
+			added = append(added, cidr)
+		}
 	} else {
 		for _, cidr := range []string{"::/1", "8000::/1"} {
 			_, dst, perr := net.ParseCIDR(cidr)
@@ -184,6 +231,11 @@ func TeardownRawTUN() error {
 	for _, cidr := range routes {
 		if _, dst, perr := net.ParseCIDR(cidr); perr == nil {
 			_ = netlink.RouteDel(&netlink.Route{LinkIndex: idx, Dst: dst})
+			if dst.IP.To4() == nil {
+				// Blackhole-маршруты (unreachable) не привязаны к
+				// интерфейсу и LinkDel их не сносит.
+				_ = netlink.RouteDel(&netlink.Route{Dst: dst, Type: unix.RTN_UNREACHABLE})
+			}
 		}
 	}
 	if addr != "" {

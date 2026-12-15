@@ -53,46 +53,6 @@ func GetOrCreateDeviceID() string {
 	return id
 }
 
-func activeProfilePath() string {
-	return filepath.Join(ConfigDir(), "active_profile")
-}
-
-func SetActiveProfile(name string) error {
-	return os.WriteFile(activeProfilePath(), []byte(name), 0o644)
-}
-
-func GetActiveProfile() string {
-	data, err := os.ReadFile(activeProfilePath())
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(data))
-}
-
-func ClearActiveProfile() {
-	_ = os.Remove(activeProfilePath())
-}
-
-func autoswitchProfilePath() string {
-	return filepath.Join(daemon.PidFilesDir(), "autoswitch_current_profile")
-}
-
-func SetAutoswitchCurrentProfile(name string) error {
-	return os.WriteFile(autoswitchProfilePath(), []byte(name), 0o644)
-}
-
-func GetAutoswitchCurrentProfile() string {
-	data, err := os.ReadFile(autoswitchProfilePath())
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(data))
-}
-
-func ClearAutoswitchCurrentProfile() {
-	_ = os.Remove(autoswitchProfilePath())
-}
-
 func splitCfgPath(profile string) string {
 	return filepath.Join(daemon.PidFilesDir(), "qwdtt-"+profile+".bl")
 }

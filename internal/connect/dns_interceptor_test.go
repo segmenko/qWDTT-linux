@@ -258,6 +258,47 @@ func TestDNSInterceptorSubdomainRouteInstalled(t *testing.T) {
 	}
 }
 
+func TestDNSInterceptorAAAAFiltered(t *testing.T) {
+	di, rec := newTestInterceptor(t, []string{"example.com"})
+
+	// AAAA is answered locally: NOERROR, no answers, question echoed,
+	// and no dynamic route learned from it.
+	query := buildDNSQuery("forms.example.com", 28)
+	resp := exchangeUDP(t, di.udp4.LocalAddr().String(), query)
+	if len(resp) != len(query) {
+		t.Fatalf("AAAA response len = %d, want %d (header+question)", len(resp), len(query))
+	}
+	if binary.BigEndian.Uint16(resp[0:2]) != 0x1234 {
+		t.Fatalf("AAAA response id = %#x, want 0x1234", binary.BigEndian.Uint16(resp[0:2]))
+	}
+	flags := binary.BigEndian.Uint16(resp[2:4])
+	if flags&0x8000 == 0 {
+		t.Fatalf("AAAA response QR not set: flags=%#x", flags)
+	}
+	if rcode := flags & 0x000F; rcode != 0 {
+		t.Fatalf("AAAA response RCODE = %d, want 0 (NOERROR)", rcode)
+	}
+	if binary.BigEndian.Uint16(resp[4:6]) != 1 {
+		t.Fatalf("AAAA response QDCOUNT = %d, want 1", binary.BigEndian.Uint16(resp[4:6]))
+	}
+	if an := binary.BigEndian.Uint16(resp[6:8]); an != 0 {
+		t.Fatalf("AAAA response ANCOUNT = %d, want 0", an)
+	}
+	if string(resp[12:]) != string(query[12:]) {
+		t.Fatalf("AAAA response question not echoed verbatim")
+	}
+	if got := rec.snapshot(); len(got) != 0 {
+		t.Fatalf("AAAA query installed dynamic routes: %v", got)
+	}
+
+	// A queries still go upstream and learn routes as before.
+	resp = exchangeUDP(t, di.udp4.LocalAddr().String(), buildDNSQuery("forms.example.com", 1))
+	ips, _, ok := parseDNSAnswers(resp)
+	if !ok || len(ips) != 1 || ips[0] != "93.184.216.34" {
+		t.Fatalf("A response ips = %v ok=%v", ips, ok)
+	}
+}
+
 func TestDNSInterceptorTCP(t *testing.T) {
 	di, rec := newTestInterceptor(t, []string{"example.com"})
 

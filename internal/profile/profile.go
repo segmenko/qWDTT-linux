@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/qwdtt/qwdtt/internal/config"
@@ -195,14 +196,6 @@ func RenameProfile(oldName, newName string) error {
 		}
 	}
 
-	if config.GetActiveProfile() == oldName {
-		_ = config.SetActiveProfile(newName)
-	}
-
-	if config.GetAutoswitchCurrentProfile() == oldName {
-		_ = config.SetAutoswitchCurrentProfile(newName)
-	}
-
 	return nil
 }
 
@@ -239,6 +232,32 @@ func ListProfileNames() []string {
 		}
 	}
 	return enabled
+}
+
+// ListEnabledByPriority returns names of enabled profiles (regular +
+// read-only) sorted by priority (highest first), then by name. Profiles
+// that fail to load (e.g. unreadable link_file) or have no peer/password
+// are excluded: ls does not show them either, and autoswitch must queue
+// exactly the loadable set.
+func ListEnabledByPriority() []string {
+	names := ListProfileNames()
+	priorities := make(map[string]int, len(names))
+	usable := names[:0]
+	for _, name := range names {
+		prof, err := LoadProfile(name)
+		if err != nil || prof.PeerAddr == "" || prof.Password == "" {
+			continue
+		}
+		priorities[name] = prof.Priority
+		usable = append(usable, name)
+	}
+	sort.Slice(usable, func(i, j int) bool {
+		if priorities[usable[i]] != priorities[usable[j]] {
+			return priorities[usable[i]] > priorities[usable[j]]
+		}
+		return usable[i] < usable[j]
+	})
+	return usable
 }
 
 // ListAllProfileNames returns names of all profiles (enabled and disabled).

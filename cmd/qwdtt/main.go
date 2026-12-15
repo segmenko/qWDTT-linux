@@ -7,7 +7,6 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/qwdtt/qwdtt/internal/config"
 	"github.com/qwdtt/qwdtt/internal/daemon"
 	"github.com/qwdtt/qwdtt/internal/goclient"
 	"github.com/qwdtt/qwdtt/internal/profile"
@@ -151,8 +150,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 				running[name] = true
 			}
 		}
-		if cur := config.GetAutoswitchCurrentProfile(); cur != "" && daemon.IsAutoSwitchDaemon() {
-			running[cur] = true
+		if res := daemon.ResolveState("autoswitch"); res.Status == daemon.StatusLive && res.State != nil && res.State.CurrentProfile != "" {
+			running[res.State.CurrentProfile] = true
 		}
 		names := make([]string, 0, len(running))
 		for name := range running {

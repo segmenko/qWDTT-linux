@@ -168,6 +168,18 @@ func (d *Dispatcher) AttachTUN(f *os.File) {
 
 func (d *Dispatcher) Shutdown() {
 	d.cancel()
+	// readLoop блокируется в tunFile.Read: без закрытия fd на idle-тоннеле
+	// Shutdown висит до первого пакета, и родителю приходится добивать
+	// процесс SIGKILL по истечении grace-периода. Deadline обязателен:
+	// голый Close блокирующий Read не прерывает.
+	if d.tunFile != nil {
+		if err := d.tunFile.SetReadDeadline(time.Now()); err != nil {
+			log.Printf("[ДИСП] Shutdown: SetReadDeadline: %v", err)
+		}
+		if err := d.tunFile.Close(); err != nil {
+			log.Printf("[ДИСП] Shutdown: tunFile.Close: %v", err)
+		}
+	}
 	d.wg.Wait()
 }
 
@@ -220,7 +232,9 @@ func (d *Dispatcher) readLoop() {
 	case <-d.ready:
 	}
 	if d.tunFile != nil {
-		rawDiagf("readLoop: разблокирован, начинаю читать из tunFile (fd=%v)", d.tunFile.Fd())
+		// Без Fd() в логе: os.File.Fd() переводит pollable fd в blocking-режим
+		// и ломает pollerRead/deadline для этого же файла.
+		rawDiagf("readLoop: разблокирован, начинаю читать из tunFile")
 	}
 
 	buf := make([]byte, readBufSize)

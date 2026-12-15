@@ -134,6 +134,30 @@ func Main() {
 		}
 	}()
 
+	// Watchdog: если демон-родитель умер (SIGKILL/крэш), этот процесс
+	// репарентится — сами завершаемся, чтобы не держать TUN-fd и сокеты
+	// сиротой. Pdeathsig на Go ненадёжен (смерть форкнувшего потока).
+	go func() {
+		origPPID := os.Getppid()
+		if origPPID <= 1 {
+			return
+		}
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if ppid := os.Getppid(); ppid != origPPID {
+					log.Printf("[КЛИЕНТ] Родитель завершился (ppid %d -> %d), завершаю работу...", origPPID, ppid)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+
 	var pauseFlag int32
 
 	// STDIN для PAUSE/RESUME/STOP и CAPTCHA_RESULT
@@ -492,7 +516,7 @@ func Main() {
 					case <-time.After(200 * time.Millisecond):
 					}
 				}
-				rawDiagf("recvTunFD успешен на попытке #%d, fd=%v", attempt, tunFile.Fd())
+				rawDiagf("recvTunFD успешен на попытке #%d", attempt)
 				disp.AttachTUN(tunFile)
 				log.Println("[RAW] TUN подключён, трафик пошёл")
 				return

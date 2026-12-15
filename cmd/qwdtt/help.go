@@ -215,7 +215,7 @@ var commandHelp = map[string]helpEntry{
 		summary:  "Connect to VPN",
 		usage:    "qwdtt connect [profile] [flags] [domains...]",
 		flags: []helpFlag{
-			{"-mode tun|socks|raw", "Connection mode (default: tun)"},
+			{"-mode tun|raw|socks (aliases: wg, wgtun, rawtun, wgsocks)", "Connection mode (default: tun)"},
 			{"-workers N", "Number of workers (default: 9)"},
 			{"-mtu N", "Tunnel MTU (default: 1280)"},
 			{"-hashes H1,H2", "Override profile hashes"},
@@ -302,7 +302,7 @@ var commandHelp = map[string]helpEntry{
 			{"-ro", "Test only read-only profiles"},
 			{"-enabled, -en", "Test only enabled profiles"},
 			{"-disabled, -dis", "Test only disabled profiles"},
-			{"-mode tun|socks|raw", "Connection mode (default: tun)"},
+			{"-mode tun|raw|socks (aliases: wg, wgtun, rawtun, wgsocks)", "Connection mode (default: tun)"},
 			{"-socks-port PORT", "SOCKS5 port, socks mode (default: 9050)"},
 			{"-socks-user USER", "SOCKS5 username, socks mode"},
 			{"-socks-password PASS", "SOCKS5 password, socks mode"},

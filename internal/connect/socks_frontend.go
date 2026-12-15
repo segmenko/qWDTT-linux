@@ -508,7 +508,7 @@ func handleBlReloadConnect(newFile string) (string, error) {
 	blRaw, _ := daemonBlRaw.Load().(string)
 	profile, _ := daemonProfileName.Load().(string)
 	if profile == "autoswitch" {
-		profile = config.GetAutoswitchCurrentProfile()
+		profile = autoswitchCurrentFromState()
 		if profile == "" {
 			return "", fmt.Errorf("autoswitch is active, but no current profile is connected")
 		}
