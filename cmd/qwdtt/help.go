@@ -61,7 +61,7 @@ var helpGroups = []struct {
 }{
 	{"Profile Management", []string{"add", "edit", "remove", "move", "list", "show", "share", "enable", "disable", "import"}},
 	{"Subscription", []string{"subscription"}},
-	{"Connection", []string{"connect", "disconnect", "switch", "log", "debug", "test"}},
+	{"Connection", []string{"connect", "disconnect", "switch", "log", "debug"}},
 	{"Device ID", []string{"device-id", "regenerate-id"}},
 	{"Bypass Routes", []string{"bl"}},
 	{"General", []string{"version", "help"}},
@@ -216,8 +216,8 @@ var commandHelp = map[string]helpEntry{
 		usage:    "qwdtt connect [profile] [flags] [domains...]",
 		flags: []helpFlag{
 			{"-mode tun|raw|socks (aliases: wg, wgtun, rawtun, wgsocks)", "Connection mode (default: tun)"},
-			{"-workers N", "Number of workers (default: 9)"},
-			{"-mtu N", "Tunnel MTU (default: 1280)"},
+			{"-workers N", "Number of workers (default: profile value or 9)"},
+			{"-mtu N", "Tunnel MTU override, tun/raw only (default: 0=auto, server MTU or 1280; socks uses server MTU)"},
 			{"-hashes H1,H2", "Override profile hashes"},
 			{"-dns RESOLVER", "DNS resolver: yandex, cloudflare, google, doh-*, custom:HOST:PORT, doh:URL (default: yandex)"},
 			{"-captcha auto|rjs|wv", "Captcha mode (default: auto)"},
@@ -290,33 +290,6 @@ var commandHelp = map[string]helpEntry{
 		usage:    "qwdtt debug",
 		examples: []string{
 			"qwdtt debug",
-		},
-	},
-	"test": {
-		synopsis: "test [profile...] [flags]",
-		summary:  "Test profile connectivity",
-		usage:    "qwdtt test [profile|link ...] [flags]",
-		flags: []helpFlag{
-			{"-timeout N", "Test timeout in seconds (default: 10)"},
-			{"-delay N", "Delay after connect in seconds (default: 5)"},
-			{"-ro", "Test only read-only profiles"},
-			{"-enabled, -en", "Test only enabled profiles"},
-			{"-disabled, -dis", "Test only disabled profiles"},
-			{"-mode tun|raw|socks (aliases: wg, wgtun, rawtun, wgsocks)", "Connection mode (default: tun)"},
-			{"-socks-port PORT", "SOCKS5 port, socks mode (default: 9050)"},
-			{"-socks-user USER", "SOCKS5 username, socks mode"},
-			{"-socks-password PASS", "SOCKS5 password, socks mode"},
-			{"-pub, --public", "Bind SOCKS5 to 0.0.0.0, socks mode"},
-			{"-listen ADDR", "Bind SOCKS5 to a specific address, socks mode"},
-			{"-transport udp|tcp", "TURN transport (default: udp)"},
-			{"-group NAME", "Test all profiles in a group"},
-			{"-sub", "Test all profiles managed by subscriptions"},
-		},
-		examples: []string{
-			"qwdtt test",
-			"qwdtt test myserver",
-			"qwdtt test myserver -mode socks -socks-port 9050",
-			"qwdtt test -group work",
 		},
 	},
 	"device-id": {
