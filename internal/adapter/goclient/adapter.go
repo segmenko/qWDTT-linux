@@ -584,8 +584,16 @@ func (a *Adapter) ApplyWireGuardConfig(conf string, turnIPs []string, bypassDoma
 		}
 	}
 
-	// Create WireGuard interface
-	if err := netlink.LinkAdd(&netlink.Wireguard{LinkAttrs: netlink.LinkAttrs{Name: a.wgIface}}); err != nil {
+	// Create WireGuard interface. MTU из конфига (серверный либо override
+	// флага, уже переписанный core-слоем в conf) задаём при создании,
+	// чтобы интерфейс ни на момент не поднимался с дефолтным MTU.
+	wgLink := &netlink.Wireguard{LinkAttrs: netlink.LinkAttrs{Name: a.wgIface}}
+	if mtu != "" {
+		if n, err := strconv.Atoi(mtu); err == nil && n > 0 {
+			wgLink.LinkAttrs.MTU = n
+		}
+	}
+	if err := netlink.LinkAdd(wgLink); err != nil {
 		return fmt.Errorf("create wireguard interface: %w\nsudo setcap cap_net_admin+eip qwdtt", err)
 	}
 
@@ -608,10 +616,8 @@ func (a *Adapter) ApplyWireGuardConfig(conf string, turnIPs []string, bypassDoma
 		return fmt.Errorf("apply wg config: %w", err)
 	}
 
-	if err := netlink.LinkSetUp(link); err != nil {
-		a.teardownWGLocked()
-		return fmt.Errorf("bring up interface: %w", err)
-	}
+	// Интерфейс пока только создан (down, с MTU из конфига): поднимаем его
+	// после адресов и MTU, перед маршрутами (см. ниже).
 
 	// rp_filter=2 (loose): ядро принимает входящие пакеты на wg-qwdtt,
 	// даже если обратный маршрут до src идёт через другой интерфейс.
@@ -651,6 +657,14 @@ func (a *Adapter) ApplyWireGuardConfig(conf string, turnIPs []string, bypassDoma
 				return fmt.Errorf("set MTU %d: %w", n, err)
 			}
 		}
+	}
+
+	// Поднимаем только теперь: ключи, адреса и MTU уже применены на созданном
+	// (down) интерфейсе, а маршруты через устройство требуют интерфейс UP —
+	// на down ядро отвечает ENETDOWN на RouteAdd.
+	if err := netlink.LinkSetUp(link); err != nil {
+		a.teardownWGLocked()
+		return fmt.Errorf("bring up interface: %w", err)
 	}
 
 	// Apply TURN IP bypass routes: next-hop'ы снимаем ДО туннельных маршрутов
@@ -717,6 +731,15 @@ func (a *Adapter) ApplyRawTUNConfig(ip, dnsCSV string, mtu int, turnIPs []string
 		tunFd, err = raw.CreateRawTUN(raw.RawIfaceName)
 		if err != nil {
 			return fmt.Errorf("create raw tun: %w", err)
+		}
+		// MTU с момента создания устройства (SetupRawTUN выставит повторно перед up).
+		if err := raw.SetRawTUNMTU(raw.RawIfaceName, mtu); err != nil {
+			tunFd.Close()
+			return fmt.Errorf("set raw MTU %d: %w", mtu, err)
+		}
+		if err := raw.SetRawTUNDown(raw.RawIfaceName); err != nil {
+			tunFd.Close()
+			return fmt.Errorf("set raw down: %w", err)
 		}
 	}
 	a.rawTunFD = tunFd

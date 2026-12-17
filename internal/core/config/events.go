@@ -215,6 +215,20 @@ func New(cfg Config) (*Core, error) {
 			return nil, fmt.Errorf("create raw tun: %w", err)
 		}
 		c.rawTunFD = tunFd
+		// Интерфейс только создан: поднимать его нельзя до полного конфига
+		// (SetupRawTUN в конце применения RAWCONF), гарантируем down.
+		if err := raw.SetRawTUNDown(raw.RawIfaceName); err != nil {
+			tunFd.Close()
+			return nil, fmt.Errorf("set raw down: %w", err)
+		}
+		// MTU флага применяем сразу при создании интерфейса (до RAWCONF):
+		// SetupRawTUN позже выставит тот же effective MTU повторно перед up.
+		if cfg.MTU > 0 {
+			if err := raw.SetRawTUNMTU(raw.RawIfaceName, cfg.MTU); err != nil {
+				tunFd.Close()
+				return nil, fmt.Errorf("set raw MTU %d: %w", cfg.MTU, err)
+			}
+		}
 		log.Printf("[CORE] Raw-режим: TUN %s создан, ждём go_client", raw.RawIfaceName)
 	}
 	return c, nil
@@ -680,8 +694,13 @@ func (c *Core) InjectTurnCreds(hash string, user, pass string, urls []string) {
 }
 
 // ApplyWireGuardConfig applies WireGuard config via adapter.
+// При заданном cfg.MTU (>0) MTU переопределяется на стороне родителя:
+// адаптер применит его через LinkSetMTU при разборе конфига.
 func (c *Core) ApplyWireGuardConfig(conf string, turnIPs []string, bypassDomains []string) error {
 	if c.adapter != nil {
+		if c.cfg.MTU > 0 {
+			conf = overrideWGMTU(conf, c.cfg.MTU)
+		}
 		return c.adapter.ApplyWireGuardConfig(conf, turnIPs, bypassDomains)
 	}
 	return fmt.Errorf("adapter not available")
