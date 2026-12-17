@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -22,7 +23,6 @@ import (
 	"github.com/qwdtt/qwdtt/internal/daemon"
 	"github.com/qwdtt/qwdtt/internal/profile"
 	"github.com/qwdtt/qwdtt/internal/subscription"
-	"github.com/qwdtt/qwdtt/internal/test"
 	"github.com/qwdtt/qwdtt/internal/utils"
 	"github.com/qwdtt/qwdtt/internal/wireguard"
 )
@@ -402,6 +402,11 @@ func cmdRemove(args []string, stdout io.Writer) error {
 	for _, name := range names {
 		if strings.HasPrefix(name, "ro-") {
 			fmt.Fprintf(os.Stderr, "[ERROR] Cannot remove read-only profile '%s'.\n", name)
+			hadErrors = true
+			continue
+		}
+		if prof, err := profile.LoadProfile(name); err == nil && prof.Subscription != "" {
+			fmt.Fprintf(os.Stderr, "[ERROR] Профиль '%s' управляется подпиской '%s'; удалите через: qwdtt sub rm %s\n", name, prof.Subscription, prof.Subscription)
 			hadErrors = true
 			continue
 		}
@@ -1116,8 +1121,8 @@ func cmdRegenerateID(stdout io.Writer) error {
 func cmdConnect(args []string, stdout, stderr io.Writer) error {
 	// Parse flags
 	params := connect.ConnectParams{
-		Workers:        9,
-		MTU:            1280,
+		Workers:        0, // 0 = из профиля (fallback 9 в tryConnectProfile)
+		MTU:            0, // 0 = авто (MTU сервера, fallback 1280 в go_client)
 		Mode:           "tun",
 		SocksPort:      9050,
 		Transport:      "udp",
@@ -1159,7 +1164,9 @@ func cmdConnect(args []string, stdout, stderr io.Writer) error {
 			if i >= len(args) {
 				return errors.New("-mtu requires a value")
 			}
-			fmt.Sscanf(args[i], "%d", &params.MTU)
+			if _, err := fmt.Sscanf(args[i], "%d", &params.MTU); err != nil || params.MTU < 0 || params.MTU > 1500 || (params.MTU > 0 && params.MTU < 576) {
+				return fmt.Errorf("invalid -mtu value %q (0=авто, иначе 576..1500)", args[i])
+			}
 		case "hashes":
 			i++
 			if i >= len(args) {
@@ -1525,7 +1532,7 @@ func cmdSwitch(stdout, stderr io.Writer) error {
 
 func cmdDebug(args []string, stdout, stderr io.Writer) error {
 	// Basic debug info
-	fmt.Fprintf(stdout, "qWDTT-linux v1.5.1 debug info:\n")
+	fmt.Fprintf(stdout, "qWDTT-linux v%s debug info:\n", version)
 	fmt.Fprintf(stdout, "  Config dir: %s\n", config.ConfigDir())
 	if res := daemon.ResolveState("autoswitch"); res.State != nil {
 		fmt.Fprintf(stdout, "  Autoswitch: mode=%s phase=%s current=%q pid=%d\n", res.State.Mode, res.State.Phase, res.State.CurrentProfile, res.State.PID)
@@ -1643,10 +1650,6 @@ func cmdLog(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
-func cmdTest(args []string, stdout, stderr io.Writer) error {
-	return test.Test(args, stdout)
-}
-
 func cmdShare(args []string, stdout io.Writer) error {
 	if len(args) < 1 {
 		return errors.New("usage: qwdtt share <name> [-qwdtt|-q]")
@@ -1674,7 +1677,11 @@ func cmdShare(args []string, stdout io.Writer) error {
 		}
 		fmt.Fprintln(stdout, utils.BuildQwdttConfigURL(link))
 	} else {
-		fmt.Fprintf(stdout, "wdtt://%s:%s:%s#%s\n", linkIP(prof.PeerAddr), linkPort(prof.PeerAddr), prof.Password, name)
+		hashes := ""
+		if len(prof.Hashes) > 0 {
+			hashes = ":" + strings.Join(prof.Hashes, ",")
+		}
+		fmt.Fprintf(stdout, "wdtt://%s:%s:0:0:%s%s#%s\n", linkIP(prof.PeerAddr), linkPort(prof.PeerAddr), prof.Password, hashes, name)
 	}
 	return nil
 }
@@ -1692,9 +1699,27 @@ func linkPort(peer string) string {
 	return ""
 }
 
+// parseImportEntries парсит JSON в список профилей: массив SubscriptionEntry
+// либо объект подписки (profiles/servers).
+func parseImportEntries(data []byte) ([]subscription.SubscriptionEntry, error) {
+	var entries []subscription.SubscriptionEntry
+	if err := json.Unmarshal(data, &entries); err == nil {
+		return entries, nil
+	}
+	var sub subscription.SubscriptionJSON
+	if err := json.Unmarshal(data, &sub); err != nil {
+		return nil, err
+	}
+	entries = sub.Profiles
+	if len(entries) == 0 {
+		entries = sub.Servers
+	}
+	return entries, nil
+}
+
 func cmdImport(args []string, stdout, stderr io.Writer) error {
 	if len(args) < 1 {
-		return errors.New("usage: qwdtt import <file.json> [-dry-run]")
+		return errors.New("usage: qwdtt import <file.json|file.zip> [-dry-run]")
 	}
 
 	path := args[0]
@@ -1710,18 +1735,38 @@ func cmdImport(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("не удалось загрузить файл: %w", err)
 	}
 
+	isZip := strings.HasSuffix(strings.ToLower(path), ".zip") || (len(data) >= 2 && data[0] == 'P' && data[1] == 'K')
 	var entries []subscription.SubscriptionEntry
-	if err := json.Unmarshal(data, &entries); err != nil {
-		// Try as subscription JSON
-		var sub subscription.SubscriptionJSON
-		if err2 := json.Unmarshal(data, &sub); err2 == nil {
-			entries = sub.Profiles
-			if len(entries) == 0 {
-				entries = sub.Servers
-			}
-		} else {
-			return fmt.Errorf("не удалось распарсить JSON: %w", err)
+	if isZip {
+		zr, err := zip.OpenReader(path)
+		if err != nil {
+			return fmt.Errorf("не удалось открыть ZIP: %w", err)
 		}
+		defer zr.Close()
+		for _, f := range zr.File {
+			if f.FileInfo().IsDir() || !strings.HasSuffix(strings.ToLower(f.Name), ".json") {
+				continue
+			}
+			rc, err := f.Open()
+			if err != nil {
+				continue
+			}
+			entryData, rerr := io.ReadAll(rc)
+			rc.Close()
+			if rerr != nil {
+				continue
+			}
+			if parsed, perr := parseImportEntries(entryData); perr == nil {
+				entries = append(entries, parsed...)
+			}
+		}
+		if len(entries) == 0 {
+			return fmt.Errorf("в ZIP %q не найдено JSON с профилями", path)
+		}
+	} else if parsed, perr := parseImportEntries(data); perr == nil {
+		entries = parsed
+	} else {
+		return fmt.Errorf("не удалось распарсить JSON: %w", perr)
 	}
 
 	if len(entries) == 0 {
@@ -1982,11 +2027,25 @@ func cmdSubscription(args []string, stdout, stderr io.Writer) error {
 				return nil
 			}
 		}
+		// Удаляем и профили подписки (не только её JSON): иначе они
+		// остались бы сиротами и блокировались бы обычным `rm`.
+		var removedProfiles []string
+		for _, profName := range profile.ListAllProfileNames() {
+			prof, err := profile.LoadProfile(profName)
+			if err != nil || prof.Subscription != name {
+				continue
+			}
+			if err := os.Remove(profile.ProfilePath(profName)); err != nil && !os.IsNotExist(err) {
+				fmt.Fprintf(os.Stderr, "[ERROR] Не удалось удалить профиль '%s': %v\n", profName, err)
+				continue
+			}
+			removedProfiles = append(removedProfiles, profName)
+		}
 		subDir := filepath.Join(config.ConfigDir(), "subscriptions")
 		if err := os.Remove(filepath.Join(subDir, name+".json")); err != nil {
 			return fmt.Errorf("не удалось удалить подписку: %w", err)
 		}
-		fmt.Fprintf(stdout, "[OK] Подписка '%s' удалена\n", name)
+		fmt.Fprintf(stdout, "[OK] Подписка '%s' удалена (профилей удалено: %d)\n", name, len(removedProfiles))
 		return nil
 	case "move", "mv":
 		if len(args) < 3 {
@@ -1994,8 +2053,16 @@ func cmdSubscription(args []string, stdout, stderr io.Writer) error {
 		}
 		oldName := args[1]
 		newName := args[2]
+		sub, err := subscription.LoadSubscription(oldName)
+		if err != nil {
+			return fmt.Errorf("не удалось переименовать подписку: %w", err)
+		}
+		sub.SubscriptionName = newName
+		if err := subscription.SaveSubscription(newName, sub); err != nil {
+			return fmt.Errorf("не удалось переименовать подписку: %w", err)
+		}
 		subDir := filepath.Join(config.ConfigDir(), "subscriptions")
-		if err := os.Rename(filepath.Join(subDir, oldName+".json"), filepath.Join(subDir, newName+".json")); err != nil {
+		if err := os.Remove(filepath.Join(subDir, oldName+".json")); err != nil {
 			return fmt.Errorf("не удалось переименовать подписку: %w", err)
 		}
 		fmt.Fprintf(stdout, "[OK] Подписка '%s' переименована в '%s'\n", oldName, newName)

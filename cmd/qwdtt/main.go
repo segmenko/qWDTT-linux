@@ -88,8 +88,6 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return cmdDebug(args[1:], stdout, stderr)
 	case "log", "lg":
 		return cmdLog(args[1:], stdout, stderr)
-	case "test":
-		return cmdTest(args[1:], stdout, stderr)
 	case "share":
 		return cmdShare(args[1:], stdout)
 	case "import":

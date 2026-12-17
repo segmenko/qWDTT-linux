@@ -15,7 +15,7 @@ _qwdtt_completions() {
 
     # Complete main command - show only primary commands, no aliases
     if [[ $COMP_CWORD -eq 1 ]]; then
-        local commands="connect disconnect switch debug add edit remove move list show share enable disable import bl device-id regenerate-id log test subscription version help"
+        local commands="connect disconnect switch debug add edit remove move list show share enable disable import bl device-id regenerate-id log subscription version help"
         # Manually filter to avoid substring matching of aliases
         local matches=()
         for word in $commands; do
@@ -137,19 +137,6 @@ _qwdtt_completions() {
                 COMPREPLY=( $(compgen -W "$enabled_profiles" -- "$cur") )
             fi
             ;;
-        test)
-            if [[ $prev == "-group" || $prev == "--group" ]]; then
-                local group_names=$(qwdtt __complete_groups 2>/dev/null)
-                COMPREPLY=( $(compgen -W "$group_names" -- "$cur") )
-            elif [[ $COMP_CWORD -ge 2 && $cur != -* ]]; then
-                local all_profiles=$(qwdtt __complete_all 2>/dev/null)
-                COMPREPLY=( $(compgen -W "$all_profiles" -- "$cur") )
-            elif [[ $cur == -* ]]; then
-                 COMPREPLY=( $(compgen -W "-ro --ro -en --en -enabled --enabled -dis --dis -disabled --disabled -group --group -sub --sub -timeout --timeout -mode --mode -socks-port --socks-port -socks-user --socks-user -socks-password --socks-password -pub --pub --public -transport --transport -delay --delay" -- "$cur") )
-             elif [[ $prev == "-mode" || $prev == "--mode" ]]; then
-                COMPREPLY=( $(compgen -W "tun socks raw" -- "$cur") )
-            fi
-            ;;
         disconnect)
             if [[ $cur == -* ]]; then
                 COMPREPLY=( $(compgen -W "--all -all --y -y --yes -yes" -- "$cur") )
@@ -167,11 +154,7 @@ _qwdtt_completions() {
             fi
             ;;
         debug|deb)
-            if [[ $cur == -* ]]; then
-                COMPREPLY=( $(compgen -W "--proto --target --timeout" -- "$cur") )
-            elif [[ $prev == "-proto" || $prev == "--proto" ]]; then
-                COMPREPLY=( $(compgen -W "tls1.0 tls1.1 tls1.2 tls1.3 http1 http2 http3" -- "$cur") )
-            fi
+            # No flags
             ;;
         list)
             if [[ $COMP_CWORD -ge 2 && $cur != -* ]]; then
