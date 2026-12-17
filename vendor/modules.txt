@@ -121,6 +121,9 @@ github.com/mdlayher/netlink/nltest
 # github.com/mdlayher/socket v0.5.1
 ## explicit; go 1.20
 github.com/mdlayher/socket
+# github.com/mdp/qrterminal v1.0.1
+## explicit
+github.com/mdp/qrterminal
 # github.com/pion/dtls/v3 v3.1.5
 ## explicit; go 1.24.0
 github.com/pion/dtls/v3
@@ -343,3 +346,8 @@ gvisor.dev/gvisor/pkg/tcpip/transport/tcp
 gvisor.dev/gvisor/pkg/tcpip/transport/tcpconntrack
 gvisor.dev/gvisor/pkg/tcpip/transport/udp
 gvisor.dev/gvisor/pkg/waiter
+# rsc.io/qr v0.2.0
+## explicit
+rsc.io/qr
+rsc.io/qr/coding
+rsc.io/qr/gf256

@@ -26,8 +26,8 @@ func TestVersion(t *testing.T) {
 	if err := run([]string{"version"}, &out, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "v1.5.1") {
-		t.Fatalf("version output = %q, want v1.5.1", out.String())
+	if !strings.Contains(out.String(), "v1.5.2") {
+		t.Fatalf("version output = %q, want v1.5.2", out.String())
 	}
 }
 
@@ -302,5 +302,50 @@ func TestSubscriptionUnknownSubcommand(t *testing.T) {
 	err := run([]string{"subscription", "bogus"}, io.Discard, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "qwdtt subscription help") {
 		t.Fatalf("err = %v, want hint with 'qwdtt subscription help'", err)
+	}
+}
+
+func TestCmdShareSub(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	profilesDir := filepath.Join(config.ConfigDir(), "profiles")
+	subBody := `{"peer":"192.0.2.10:56000","password":"fake","hashes":["h1"],"listen":"127.0.0.1:9000","workers":9,"subscription":"mysub"}`
+	writeCmdProfile(t, profilesDir, "subprof1", subBody)
+	writeCmdProfile(t, profilesDir, "plainprof", `{"peer":"192.0.2.11:56000","password":"fake","hashes":["h2"],"listen":"127.0.0.1:9000","workers":9}`)
+	subsDir := filepath.Join(config.ConfigDir(), "subscriptions")
+	writeCmdProfile(t, subsDir, "mysub", `{"url":"https://example.com/s.json","subscriptionName":"mysub","profiles":["subprof1"]}`)
+	writeCmdProfile(t, subsDir, "other", `{"url":"https://example.com/other.json","subscriptionName":"other","profiles":[]}`)
+
+	// Конкретная подписка: только её URL, профили подписки не печатаются.
+	var out bytes.Buffer
+	if err := cmdShare([]string{"--sub", "mysub"}, &out); err != nil {
+		t.Fatalf("share --sub mysub: %v", err)
+	}
+	if got := strings.TrimSpace(out.String()); got != "https://example.com/s.json" {
+		t.Fatalf("share --sub mysub = %q, want only subscription URL", got)
+	}
+
+	// Без имени подписки — URL всех подписок, по одному на строку (pipe-режим).
+	out.Reset()
+	if err := cmdShare([]string{"--sub"}, &out); err != nil {
+		t.Fatalf("share --sub: %v", err)
+	}
+	got := out.String()
+	if !strings.Contains(got, "https://example.com/s.json") || !strings.Contains(got, "https://example.com/other.json") || strings.Contains(got, "wdtt://") {
+		t.Fatalf("share --sub output = %q, want both subscription URLs only", got)
+	}
+
+	// Несуществующая подписка — ошибка.
+	out.Reset()
+	if err := cmdShare([]string{"--sub", "nope"}, &out); err == nil || !strings.Contains(err.Error(), "не найдена") {
+		t.Fatalf("share --sub nope: err = %v, want not-found error", err)
+	}
+
+	// Одиночный share не изменился: одна ссылка нужного профиля.
+	out.Reset()
+	if err := cmdShare([]string{"plainprof"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(out.String()); got != "wdtt://192.0.2.11:56000:0:0:fake:h2#plainprof" {
+		t.Fatalf("share plainprof = %q", got)
 	}
 }
