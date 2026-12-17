@@ -31,7 +31,6 @@ internal/
   notify/                  # D-Bus уведомления
   suspend/                 # suspend/resume (D-Bus)
   utils/                   # Парсинг wdtt:// qwdtt://, форматирование, утилиты
-  test/                    # Логика `qwdtt test`
   wireguard/               # WG-конфиг/маршруты/детали запущенных профилей
 modules/nixos/default.nix  # NixOS модуль
 completions/               # bash/fish completion
@@ -54,14 +53,8 @@ go.mod go.sum vendor/      # Зависимости (vendor — источник
 5. Получить события/конфиг (RAWCONF/WG/капча/статистика), поднять TUN/WireGuard/маршруты/nftables по выбранному режиму.
 6. Писать лог/статус, обрабатывать сигналы и остановку.
 
-### Тест (`test`)
-1. Взять профиль или ссылку `wdtt://`/`qwdtt://`.
-2. Поднять core, дождаться нужных событий (auth/connect/internet).
-3. Для socks — проверить через wireproxy/SOCKS; для tun/raw — проверить интерфейс/интернет.
-4. Корректно teardown.
-
 ## Команды (основные)
-`add`, `edit`, `remove/rm`, `move/mv`, `list/ls`, `show/sh`, `share`, `enable/en`, `disable/dis`, `import`, `connect/con`, `disconnect/discon`, `switch/sw`, `debug/deb`, `log/lg`, `test`, `device-id/id`, `regenerate-id`, `subscription/sub`, `bl`, `version`, `help`.
+`add`, `edit`, `remove/rm`, `move/mv`, `list/ls`, `show/sh`, `share`, `enable/en`, `disable/dis`, `import`, `connect/con`, `disconnect/discon`, `switch/sw`, `debug/deb`, `log/lg`, `device-id/id`, `regenerate-id`, `subscription/sub`, `bl`, `version`, `help`.
 Ключевые флаги `connect`: `-mode tun|socks|raw`, `-workers`, `-mtu`, `-dns`, `-auto-switch`, `-socks-port/-socks-user/-socks-password/-listen/-pub`, `-raw-port`, `-transport`, `-obfs`, `-notls`, `-captcha`, `-bl/-bl-file`, `-log`, `-toggle`.
 
 ## Разработка: happy path
@@ -90,6 +83,17 @@ go vet ./...
 go test ./...
 ```
 Для релизной сборки: `go build -mod=vendor -trimpath -ldflags="-s -w" -o qwdtt ./cmd/qwdtt`.
+
+### Коммиты
+Формат — по фактической конвенции последних коммитов (`fix:`/`feat:`/`restructure:`…), свободные формы («dry …», «renew …», «complete …») не использовать.
+
+- Заголовок: `<type>: <summary>` одной строкой, тип — строчными буквами, summary — с маленькой буквы и без точки в конце.
+- Типы: `feat` — новая функциональность; `fix` — исправление; `refactor` — рефакторинг без изменения поведения; `restructure` — перемещения/перекомпоновка пакетов и слоёв; `improve` — доработка существующего; `docs` — документация; `chore` — рутина (vendor, зависимости); `init` — только первичное scaffolding. Scope в скобках не используется — область пишется в summary/теле.
+- Коммиты — на русском: summary и тело пишутся по-русски; тип (`feat:`/`fix:`/…), технические имена, пути и идентификаторы остаются как есть. Английский summary не использовать.
+- Один коммит — одна логическая тема: крупные перемещения отдельным `restructure`, изменения поведения — отдельным `feat`/`fix` (как серии `restructure` при миграции в `internal/`).
+- Релизный коммит: префикс версии перед типом — `v1.5.1 fix: …` (по последнему релизу).
+- Тело (для не-trivial коммитов): пустая строка после заголовка, затем буллеты `- …`, сгруппированные по областям с префиксом области (`- bl: …`, `- socks: …`, `- daemon: …`, `- адаптер: …`); строки тела переносить на ~72–80 символов. Важные инварианты/ограничения изменения — отдельным абзацем в конце тела (например: `internal/goclient не изменён.`).
+- Маленькие изменения — одним заголовком без тела (как `chore: обновить vendor и зависимости`).
 
 ### Версия
 Версию менять согласованно там, где она реально задана: `cmd/qwdtt/main.go` (`const version`), строка debug в `cmd/qwdtt/commands.go`, проверка в `cmd/qwdtt/main_test.go`, `flake.nix`, `modules/nixos/default.nix`, `README.md` (ссылки релиза). Не трогать `vendor/` и unrelated числа.

@@ -52,13 +52,12 @@ qWDTT-linux помогает управлять VPN-профилями из те
 - Read-only профили через NixOS-модуль, в том числе с `sops-nix`.
 - Подписки с обновлением профилей по HTTPS.
 - Импорт профилей из JSON и ZIP, включая архивы мобильного приложения.
-- Экспорт профиля в виде share-ссылки и QR-кода.
-- Тестирование одного профиля или целой группы.
+- Экспорт профиля в виде share-ссылки.
 
 ### Диагностика и интеграция
 
 - Просмотр логов демона, в том числе в реальном времени.
-- Debug-режим для мониторинга состояния соединения.
+- Debug-сводка (`qwdtt debug`, без флагов): запущенные демоны, состояние autoswitch, bypass-списки и активность интерфейсов `wg-qwdtt`/`raw-qwdtt`.
 - D-Bus-уведомления о подключениях и событиях.
 - Bash- и Fish-autocompletion.
 
@@ -213,11 +212,6 @@ sudo pacman -S iputils curl
 
 ```bash
 sudo dnf install iputils curl
-```
-
-#### До v1.0.0 также
-```
-patchelf
 ```
 
 ### Скачивание и установка бинарника из Release
@@ -410,8 +404,8 @@ qwdtt enable myserver mysrv2          # включить несколько пр
 qwdtt rm myserver mysrv2              # удалить несколько профилей
 qwdtt show myserver mysrv2            # показать несколько профилей
 qwdtt move myserver myserver-new      # переименовать профиль
-qwdtt share myserver        # QR-код и share-ссылка (wdtt:// формат)
-qwdtt share myserver -qwdtt  # QR-код и qwdtt://config? ссылка (alias: -q)
+qwdtt share myserver        # share-ссылка (wdtt:// формат)
+qwdtt share myserver -qwdtt  # qwdtt://config? ссылка (alias: -q)
 qwdtt share myserver | tail -n1 | wl-copy  # скопировать share-ссылку в буфер обмена
 ```
 </details>
@@ -423,10 +417,8 @@ qwdtt connect <profile> [флаги]      - Подключиться к VPN (ali
 qwdtt disconnect [profile] [-y]      - Отключиться от VPN (alias: discon; без профиля — единственный запущенный демон или интерактивный выбор; имя текущего подпрофиля autoswitch отключает autoswitch целиком; -y — пропустить подтверждение)
 qwdtt switch                         - Переключить на следующий профиль в auto-switch режиме (alias: sw)
 qwdtt log [profile] [-n N] [-f]      - Показать лог демона (alias: lg; без профиля — autoswitch, если запущен, иначе первый запущенный демон)
-qwdtt share <name> [-qwdtt|-q]       - Показать share-ссылку и QR-код (-qwdtt/-q: qwdtt://config? формат)
-qwdtt debug                          - Показать debug-информацию о состоянии подключения (alias: deb)
-qwdtt test [profile1 or link...] [флаги]    - Тестировать подключение (VKAuth, Workers, Connect, InternetCheck; без аргументов — все профили)
-                                        Аргументы: имена профилей, маски, wdtt:// и qwdtt:// ссылки
+qwdtt share <name> [-qwdtt|-q]       - Показать share-ссылку (-qwdtt/-q: qwdtt://config? формат)
+qwdtt debug                          - Показать debug-информацию о состоянии подключения (alias: deb; без флагов и аргументов)
 qwdtt add <name> <wdtt://... или "qwdtt://config?name=..."> - Добавить профиль
 qwdtt edit <name1> [name2] ... [флаги]  - Редактировать профили (флаги применяются ко всем)
 qwdtt move <old_name> <new_name>      - Переименовать профиль (alias: mv)
@@ -436,19 +428,17 @@ qwdtt show <name1> [name2] ...       - Показать профили (alias: s
 qwdtt enable <name1> [name2] ...     - Включить профили (alias: en)
 qwdtt disable <name1> [name2] ...    - Отключить профили (alias: dis)
 
-# Управление группами: edit, remove, show, enable, disable, test поддерживают -group
+# Управление группами: edit, remove, show, enable, disable поддерживают -group
 qwdtt enable -group work             - Включить все профили группы "work"
 qwdtt disable -group work            - Отключить все профили группы "work"
 qwdtt en -ro                         - Включить все read-only профили (alias: enable -ro)
 qwdtt show -group work               - Показать все профили группы "work"
 qwdtt remove -group work             - Удалить все профили группы "work"
 qwdtt edit -group work -priority 100 - Изменить все профили группы "work"
-qwdtt test -group work               - Протестировать все профили группы "work"
 
-# Маски (glob): edit, remove, show, enable, disable, test принимают маски * ? [abc]
+# Маски (glob): edit, remove, show, enable, disable принимают маски * ? [abc]
 qwdtt rm 'wdtt_*'                    - Удалить все профили, начинающиеся с wdtt_ (с подтверждением)
 qwdtt rm 'wdtt_*' -y                 - То же без подтверждения
-qwdtt test 'wdtt_*'                  - Протестировать все профили по маске
 # ВАЖНО: в fish и bash маску нужно заключать в кавычки, иначе её раскроет сам шелл
 qwdtt import <file.json|file.zip> [--dry-run] - Импортировать профили из JSON или ZIP (--dry-run: просмотр без сохранения)
 qwdtt bl <add|list|remove|find|init|load|unload> [-file PATH] [-p PROFILE] [-r] - Управление списком обхода туннеля (bypass routes) в JSON-файле
@@ -477,20 +467,32 @@ qwdtt help <command> [sub]           - Справка по команде: фл�
 qwdtt <command> help                 - То же для любой команды (например: qwdtt bl help add, qwdtt connect --help)
 ```
 
-### Параметры `debug`
+### Команда `debug`
 
-- `--proto LIST` — последовательно проверить указанные протоколы; доступны `tls1.0`, `tls1.1`, `tls1.2`, `tls1.3`, `http1`, `http2`, `http3`. По умолчанию проверяются все.
-- `--target host:port` — адрес для проверки (по умолчанию `harizma.ai:443`).
-- `--timeout N` — таймаут dial/handshake в секундах (по умолчанию `2`).
+`qwdtt debug` (alias: `deb`) — read-only сводка текущего состояния подключения, без флагов и аргументов (подробная справка — `qwdtt debug --help`). Соединение не устанавливает и сеть не меняет, поэтому удобно мониторить состояние через `watch -n 1 qwdtt debug`.
 
-Примеры:
+Выводит:
 
-```bash
-qwdtt debug --proto tls1.2,tls1.3
-qwdtt debug --proto http2,http3
-qwdtt debug --target example.com:443 --proto tls1.2,tls1.3,http1,http2
-qwdtt debug --target example.com:443 --proto tls1.3 --timeout 3
+- версию и config dir;
+- состояние autoswitch: режим, фазу, текущий профиль и PID (для демона старого формата без state-файла — `legacy daemon`, если autoswitch не запущен — `none`);
+- запущенные демоны: имя, PID и режим, а также bypass-список каждого (домены из `-bl` и bl-файла; неприменённые изменения в bl-файле помечаются `[!]`);
+- активность интерфейсов: `WireGuard interface wg-qwdtt` и `Raw TUN interface raw-qwdtt`.
+
+Пример вывода:
+
+```text
+qWDTT-linux v1.5.1 debug info:
+  Config dir: /home/user/.config/qwdtt
+  Autoswitch: mode=tun phase=running current="myserver" pid=1234
+  Running daemons:
+    myserver (PID: 1234, mode: tun)
+  Black list (2):
+    vk.com  yandex.ru
+  WireGuard interface wg-qwdtt: active
+  Raw TUN interface raw-qwdtt: inactive
 ```
+
+Для диагностики подключения используйте `qwdtt log` (лог демона).
 
 ### Короткие алиасы
 
@@ -513,8 +515,8 @@ mv     - move
 
 - `-auto-switch` - переключение между профилями при сбоях
 - `-toggle` - остановить запущенный профиль (или autoswitch), либо запустить если не запущен
-- `-workers N` - количество воркеров (кратно 9, default: 9)
-- `-mtu N` - MTU туннеля (default: 1280, max: 1500)
+- `-workers N` - количество воркеров (кратно 9; без флага — из профиля, иначе 9)
+- `-mtu N` - override MTU туннеля, только `tun`/`raw` (default: 0 = MTU сервера, fallback 1280; явно: 576..1500). В режиме `socks` игнорируется — там используется MTU сервера
 - `-timeout N` - таймаут для auto-switch (default: 120)
 - `-hashes H1,H2` - переопределить хеши профиля
 - `-dns RESOLVER` - DNS resolver (default: yandex)
@@ -581,7 +583,7 @@ qwdtt bl find yandex.ru -file ./qwdtt_bypass_sites.json
 # Подменить bl-file у уже запущенного соединения (tun/raw/socks) без переподключения
 qwdtt con myserver -bl-file ./qwdtt_bypass_sites.json
 qwdtt bl load ./qwdtt_bypass_sites_2.json              # заменить bl-file на лету
-qwdtt debug                                           # увидеть новые splitroutes
+qwdtt debug                                           # проверить обновлённый bypass-список запущенного профиля
 
 # Отключить bl-file для запущенного соединения: использовать только inline -bl домены
 qwdtt bl unload                                       # автоопределение TUN/RAW
@@ -628,25 +630,6 @@ qwdtt bl unload -p socks-profile                      # для socks профи�
 - `-ro` - только read-only профили (имена с префиксом `ro-`)
 - `-sub` - только профили, управляемые подписками
 
-## Флаги test (не рекомендуется часто стучаться в turn)
-
-- `-ro` - тестировать только read-only профили
-- `-en` / `-enabled` - тестировать только включённые профили
-- `-dis` / `-disabled` - тестировать только отключённые профили
-- `-group GROUP` - тестировать все профили группы
-- `-sub` - тестировать все профили, управляемые подписками
-- `-mode MODE` - режим подключения: `tun`, `socks` или `raw` (алиасы: `wg`/`wgtun`, `rawtun`, `wgsocks`; default: tun)
-- `-socks-port N` - порт SOCKS5 (default: 9050, с `-mode socks`)
-- `-socks-user USER` - логин SOCKS5 (только с `-mode socks`)
-- `-socks-password PASS` - пароль SOCKS5 (только с `-mode socks`)
-- `-pub` / `--public` - слушать на 0.0.0.0 вместо 127.0.0.1 (только с `-mode socks`)
-- `-listen ADDR` - привязать SOCKS5 к конкретному адресу (только с `-mode socks`)
-- `-timeout N` - таймаут тестирования подключения в секундах (default: 10)
-- `-delay N` - пауза между профилями в секундах (default: 5)
-- `-transport TRANSPORT` - транспорт до TURN-relay: `udp` или `tcp` (default: udp)
-
-  Примеры: `qwdtt test --delay 2`, `qwdtt test myserver mysrv2 --delay 10`, `qwdtt test myserver -mode socks -socks-port 9051`
-
 ## Auto-switch и режимы подключения
 
 **Auto-switch (autoswitch):**
@@ -659,7 +642,7 @@ qwdtt bl unload -p socks-profile                      # для socks профи�
 - Таймаут на установку соединения одной попытки — `-timeout` (по умолчанию 120 с)
 
 **Режим tun:**
-- Алиасы для `-mode` (в `connect` и `test`): `wg`/`wgtun` = `tun`, `rawtun` = `raw`, `wgsocks` = `socks`
+- Алиасы для `-mode` (в `connect`): `wg`/`wgtun` = `tun`, `rawtun` = `raw`, `wgsocks` = `socks`
 - Только одно активное tun-соединение (через WireGuard kernel interface `wg-qwdtt`)
 - Туннель работает только по IPv4: на время tun/raw-сессии маршруты `::/1` и `8000::/1` ставятся в unreachable-blackhole, поэтому приложения сразу откатываются на IPv4 вместо зависания на недоступном нативном IPv6 (явные bypass `/128` из bl-списка при этом продолжают ходить напрямую)
 
@@ -697,13 +680,12 @@ qwdtt://config?name=Имя&peer=IP:DTLSPort&hashes=hash1,hash2&workers=18&port=9
 - `port` — локальный порт прослушивания (по умолчанию 9000)
 - `pass` — пароль (обязательно)
 
-Оба формата поддерживаются в командах `add`, `test` и для `share -qwdtt` (alias `-q`).
+Оба формата поддерживаются в команде `add` и для `share -qwdtt` (alias `-q`).
 
 > **Важно для bash**: ссылка **qwdtt://config?** содержит символы `&`, которые bash интерпретирует как оператор фонового выполнения. **Обязательно закавычивайте** URL в кавычки:
 > ```bash
 > # Правильно (одинарные кавычки):
 > qwdtt add 'qwdtt://config?name=МойСервер&peer=1.2.3.4:56000&pass=secret'
-> qwdtt test 'qwdtt://config?name=МойСервер&peer=1.2.3.4:56000&pass=secret'
 > ```
 > В fish или zsh эта проблема отсутствует.
 </details>
