@@ -317,7 +317,9 @@ func ApplySubscription(subName, url string) (created []string, removed []string,
 		return nil, nil, err
 	}
 
-	subName = sub.SubscriptionName
+	// Имя подписки задаёт вызывающий (файл <subName>.json) и не меняется
+	// ни из JSON, ни из сохранённого SubscriptionName внутри файла:
+	// иначе `sub move` воскрешал старый файл при следующем update.
 
 	// Снапшот приоритетов до удаления: пересозданные профили с теми же
 	// именами должны сохранить прежний приоритет (ручная настройка

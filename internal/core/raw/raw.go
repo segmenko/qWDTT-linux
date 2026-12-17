@@ -44,6 +44,38 @@ func CreateRawTUN(name string) (*os.File, error) {
 	return createRawTUNRetry(name, tunBusyRetries, tunBusyInterval, tryCreateRawTUN)
 }
 
+// SetRawTUNDown гарантирует, что созданный интерфейс остаётся опущенным
+// (down) до применения полного конфига в SetupRawTUN: создание устройства
+// не должно поднимать его само по себе.
+func SetRawTUNDown(name string) error {
+	link, err := netlink.LinkByName(name)
+	if err != nil {
+		return fmt.Errorf("lookup %s: %w", name, err)
+	}
+	if err := netlink.LinkSetDown(link); err != nil {
+		return fmt.Errorf("link set down %s: %w", name, err)
+	}
+	return nil
+}
+
+// SetRawTUNMTU выставляет MTU на уже созданном TUN-интерфейсе. Нужно для
+// момента создания интерфейса — до получения конфига (RAWCONF): TUNSETIFF
+// не умеет задавать MTU, поэтому MTU флага применяется сразу после создания
+// устройства, а не только при последующем SetupRawTUN. mtu <= 0 — no-op.
+func SetRawTUNMTU(name string, mtu int) error {
+	if mtu <= 0 {
+		return nil
+	}
+	link, err := netlink.LinkByName(name)
+	if err != nil {
+		return fmt.Errorf("lookup %s: %w", name, err)
+	}
+	if err := netlink.LinkSetMTU(link, mtu); err != nil {
+		return fmt.Errorf("mtu %d: %w", mtu, err)
+	}
+	return nil
+}
+
 func createRawTUNRetry(name string, attempts int, interval time.Duration, once func(string) (*os.File, error)) (*os.File, error) {
 	var err error
 	for i := 0; i < attempts; i++ {
@@ -138,6 +170,9 @@ func SetupRawTUN(name, addr string, mtu int) error {
 		return fmt.Errorf("addr add %s: %w", addr, err)
 	}
 
+	// Поднимаем только теперь: MTU и адрес уже применены на созданном (down)
+	// интерфейсе, а маршруты через устройство требуют интерфейс UP —
+	// на down ядро отвечает ENETDOWN ("network is down") на RouteAdd.
 	if err := netlink.LinkSetUp(link); err != nil {
 		return fmt.Errorf("link set up: %w", err)
 	}

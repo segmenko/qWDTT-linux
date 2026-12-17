@@ -121,13 +121,20 @@ func ValidateWorkers(n int) error {
 func parseWdttURL(raw string) (*WdttLink, error) {
 	stripped := strings.TrimPrefix(strings.TrimSpace(raw), "wdtt://")
 	parts := strings.Split(stripped, ":")
-	if len(parts) < 5 {
-		return nil, fmt.Errorf("неверный формат URL (нужно минимум 5 полей)")
+	if len(parts) < 3 {
+		return nil, fmt.Errorf("неверный формат URL (нужно минимум 3 поля)")
 	}
 
 	ip := parts[0]
 	dtlsPort := parts[1]
-	tail := strings.Join(parts[4:], ":")
+	// Полная форма: ip:port:port2:port3:password[:hashes]#Name (>=5 полей,
+	// поля 2-3 игнорируются). Короткая форма share: ip:port:password#Name.
+	var tail string
+	if len(parts) >= 5 {
+		tail = strings.Join(parts[4:], ":")
+	} else {
+		tail = strings.Join(parts[2:], ":")
+	}
 
 	name := "Server"
 	hashIdx := strings.LastIndex(tail, "#")

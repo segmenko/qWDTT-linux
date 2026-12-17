@@ -609,6 +609,16 @@ func (r *rawTunOnce) applyOnce(apply func() error) (bool, error) {
 	return true, nil
 }
 
+// effectiveRawMTU выбирает MTU для raw-интерфейса: явный override
+// пользователя (mtu > 0, флаг -mtu) побеждает серверный MTU из RAWCONF;
+// при override <= 0 используется серверный.
+func effectiveRawMTU(serverMTU, override int) int {
+	if override > 0 {
+		return override
+	}
+	return serverMTU
+}
+
 func tryConnectProfile(
 	profileName string,
 	workers, mtu int,
@@ -675,6 +685,11 @@ func tryConnectProfile(
 				prof.Hashes = append(prof.Hashes, h)
 			}
 		}
+	}
+
+	// CLI -workers не задан (0) — берём значение из профиля.
+	if workers <= 0 {
+		workers = prof.Workers
 	}
 
 	// Округление количества воркеров до кратного 9
@@ -866,13 +881,13 @@ func tryConnectProfile(
 			return c.SendTunFD(tunFd)
 		})
 	}
-	applyRawOnce := func(ip, dnsCSV string, mtu int, turnIPs []string) (bool, error) {
+	applyRawOnce := func(ip, dnsCSV string, serverMTU int, turnIPs []string) (bool, error) {
 		return delivery.applyOnce(func() error {
 			tunFd := c.GetRawTunFD()
 			if tunFd == nil {
 				return errors.New("TUN fd не создан")
 			}
-			return c.ApplyRawTUNConfig(ip, dnsCSV, mtu, turnIPs, bypassDomains, tunFd)
+			return c.ApplyRawTUNConfig(ip, dnsCSV, effectiveRawMTU(serverMTU, mtu), turnIPs, bypassDomains, tunFd)
 		})
 	}
 	attemptDone := make(chan struct{})
@@ -903,17 +918,17 @@ func tryConnectProfile(
 				return
 			}
 			ip, dnsCSV := parts[0], parts[1]
-			mtu := 1280
+			serverMTU := 1280
 			if n, err := strconv.Atoi(parts[2]); err == nil && n > 0 {
-				mtu = n
+				serverMTU = n
 			}
-			applied, err := applyRawOnce(ip, dnsCSV, mtu, c.GetTurnIPs())
+			applied, err := applyRawOnce(ip, dnsCSV, serverMTU, c.GetTurnIPs())
 			if err != nil {
 				log.Printf("[CORE] Proactive ApplyRawTUNConfig не удался: %v", err)
 				return
 			}
 			if applied {
-				log.Printf("[CORE] Proactive ApplyRawTUNConfig успешно, IP=%s, MTU=%d", ip, mtu)
+				log.Printf("[CORE] Proactive ApplyRawTUNConfig успешно, IP=%s, MTU=%d", ip, effectiveRawMTU(serverMTU, mtu))
 				c.EmitRunning()
 				if timeout != nil {
 					timeout.Stop()
@@ -1024,9 +1039,9 @@ func tryConnectProfile(
 						parts := strings.Split(strings.TrimPrefix(ev.Data, "RAWCONF:"), "|")
 						if len(parts) == 3 {
 							ip, dnsCSV := parts[0], parts[1]
-							mtu := 1280
+							serverMTU := 1280
 							if n, err := strconv.Atoi(parts[2]); err == nil && n > 0 {
-								mtu = n
+								serverMTU = n
 							}
 							turnIPs := c.GetTurnIPs()
 
@@ -1060,14 +1075,14 @@ func tryConnectProfile(
 							// applyRawOnce идемпотентна и применит его только если
 							// proactive-путь этого ещё не сделал. Финальную проверку,
 							// split-cfg и уведомление ниже выполняем в любом случае.
-							applied, err := applyRawOnce(ip, dnsCSV, mtu, turnIPs)
+							applied, err := applyRawOnce(ip, dnsCSV, serverMTU, turnIPs)
 							if err != nil {
 								notify.NotifyError(profileName, "Не удалось настроить raw TUN интерфейс")
 								log.Printf("[ERROR] Не удалось настроить raw TUN: %v", err)
 								continue
 							}
 							if applied {
-								log.Printf("[OK] Raw TUN интерфейс настроен, IP=%s, MTU=%d", ip, mtu)
+								log.Printf("[OK] Raw TUN интерфейс настроен, IP=%s, MTU=%d", ip, effectiveRawMTU(serverMTU, mtu))
 								log.Println("[OK] Туннель активен")
 								c.EmitRunning()
 							} else {
