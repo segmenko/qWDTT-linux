@@ -83,11 +83,11 @@ _qwdtt_completions() {
             fi
             ;;
         share)
-            if [[ $prev == "-group" || $prev == "--group" ]]; then
-                local group_names=$(qwdtt __complete_groups 2>/dev/null)
-                COMPREPLY=( $(compgen -W "$group_names" -- "$cur") )
+            if [[ $prev == "-sub" || $prev == "--sub" ]]; then
+                local sub_names=$(qwdtt __complete_subscriptions 2>/dev/null)
+                COMPREPLY=( $(compgen -W "$sub_names" -- "$cur") )
             elif [[ $cur == -* ]]; then
-                 COMPREPLY=( $(compgen -W "-qwdtt -q --qwdtt --q -group --group" -- "$cur") )
+                 COMPREPLY=( $(compgen -W "-qwdtt -q --qwdtt --q --sub -sub" -- "$cur") )
             elif [[ $COMP_CWORD -ge 2 && $cur != -* ]]; then
                 local all_profiles=$(qwdtt __complete_all 2>/dev/null)
                 COMPREPLY=( $(compgen -W "$all_profiles" -- "$cur") )

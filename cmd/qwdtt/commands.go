@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mdp/qrterminal"
+
 	"github.com/qwdtt/qwdtt/internal/config"
 	"github.com/qwdtt/qwdtt/internal/connect"
 	coreraw "github.com/qwdtt/qwdtt/internal/core/raw"
@@ -1650,23 +1652,11 @@ func cmdLog(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
-func cmdShare(args []string, stdout io.Writer) error {
-	if len(args) < 1 {
-		return errors.New("usage: qwdtt share <name> [-qwdtt|-q]")
-	}
-	name := args[0]
-	useQwdtt := false
-	for _, a := range args[1:] {
-		if strings.TrimLeft(a, "-") == "qwdtt" || strings.TrimLeft(a, "-") == "q" {
-			useQwdtt = true
-		}
-	}
-	prof, err := profile.LoadProfile(name)
-	if err != nil {
-		return fmt.Errorf("не удалось загрузить профиль '%s': %w", name, err)
-	}
+// buildShareLink собирает share-ссылку профиля в обычном (wdtt://) или
+// qwdtt://config формате.
+func buildShareLink(prof *profile.ProfileData, name string, useQwdtt bool) string {
 	if useQwdtt {
-		link := &utils.WdttLink{
+		l := &utils.WdttLink{
 			IP:       strings.Split(prof.PeerAddr, ":")[0],
 			DTLSPort: strings.Split(prof.PeerAddr, ":")[1],
 			Password: prof.Password,
@@ -1675,14 +1665,100 @@ func cmdShare(args []string, stdout io.Writer) error {
 			Workers:  prof.Workers,
 			Port:     strings.TrimPrefix(prof.Listen, "127.0.0.1:"),
 		}
-		fmt.Fprintln(stdout, utils.BuildQwdttConfigURL(link))
-	} else {
-		hashes := ""
-		if len(prof.Hashes) > 0 {
-			hashes = ":" + strings.Join(prof.Hashes, ",")
-		}
-		fmt.Fprintf(stdout, "wdtt://%s:%s:0:0:%s%s#%s\n", linkIP(prof.PeerAddr), linkPort(prof.PeerAddr), prof.Password, hashes, name)
+		return utils.BuildQwdttConfigURL(l)
 	}
+	hashes := ""
+	if len(prof.Hashes) > 0 {
+		hashes = ":" + strings.Join(prof.Hashes, ",")
+	}
+	return fmt.Sprintf("wdtt://%s:%s:0:0:%s%s#%s", linkIP(prof.PeerAddr), linkPort(prof.PeerAddr), prof.Password, hashes, name)
+}
+
+func stdoutIsTerminal(stdout io.Writer) bool {
+	f, ok := stdout.(*os.File)
+	if !ok {
+		return false
+	}
+	st, err := f.Stat()
+	return err == nil && st.Mode()&os.ModeCharDevice != 0
+}
+
+// printShareLink печатает один share-блок: в терминале — заголовок
+// (<label>: <name>), QR-код и ссылку в самом низу; в пайп/файл — только
+// саму ссылку одной строкой, чтобы вывод можно было копировать в буфер
+// или скрипты.
+func printShareLink(stdout io.Writer, label, name, link string) {
+	if stdoutIsTerminal(stdout) {
+		fmt.Fprintf(stdout, "%s: %s\n\n", label, name)
+		fmt.Fprintln(stdout, "QR-код:")
+		qrterminal.GenerateHalfBlock(link, qrterminal.L, stdout)
+		fmt.Fprintln(stdout, "\nСсылка:")
+		fmt.Fprintln(stdout, link)
+		return
+	}
+	fmt.Fprintln(stdout, link)
+}
+
+func cmdShare(args []string, stdout io.Writer) error {
+	useQwdtt := false
+	subFlag := false
+	var positional string
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") {
+			switch strings.TrimLeft(a, "-") {
+			case "qwdtt", "q":
+				useQwdtt = true
+			case "sub":
+				subFlag = true
+			}
+			continue
+		}
+		if positional == "" {
+			positional = a
+		}
+	}
+
+	if subFlag {
+		// --sub [подписка]: ссылка (URL) подписки, которой можно поделиться
+		// для последующего `qwdtt sub add <url>`. Флаг -q здесь не применим:
+		// URL подписки печатается как сохранён.
+		var subs []string
+		if positional != "" {
+			if !subscription.IsSubscriptionName(positional) {
+				return fmt.Errorf("подписка '%s' не найдена", positional)
+			}
+			subs = []string{positional}
+		} else {
+			subs = subscription.ListSubscriptions()
+		}
+		printed := 0
+		for _, subName := range subs {
+			sub, err := subscription.LoadSubscription(subName)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "[ERROR] %s: %v\n", subName, err)
+				continue
+			}
+			if sub.URL == "" {
+				fmt.Fprintf(os.Stderr, "[ERROR] Подписка '%s': URL не задан\n", subName)
+				continue
+			}
+			if printed > 0 && stdoutIsTerminal(stdout) {
+				fmt.Fprintln(stdout)
+			}
+			printShareLink(stdout, "Подписка", subName, sub.URL)
+			printed++
+		}
+		return nil
+	}
+
+	if positional == "" {
+		return errors.New("usage: qwdtt share <name> [-qwdtt|-q] | qwdtt share --sub [subscription]")
+	}
+	prof, err := profile.LoadProfile(positional)
+	if err != nil {
+		return fmt.Errorf("не удалось загрузить профиль '%s': %w", positional, err)
+	}
+	printShareLink(stdout, "Профиль", positional, buildShareLink(prof, positional, useQwdtt))
 	return nil
 }
 

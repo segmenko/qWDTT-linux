@@ -149,15 +149,18 @@ var commandHelp = map[string]helpEntry{
 		},
 	},
 	"share": {
-		synopsis: "share <name> [-qwdtt|-q]",
-		summary:  "Show a profile share link",
-		usage:    "qwdtt share <name> [-qwdtt|-q]",
+		synopsis: "share <name> [-qwdtt|-q] | share --sub [subscription]",
+		summary:  "Show a profile share link and QR code; --sub shows subscription links",
+		usage:    "qwdtt share <name> [-qwdtt|-q]\n  qwdtt share --sub [subscription]",
 		flags: []helpFlag{
-			{"-qwdtt, -q", "Use qwdtt://config? format instead of wdtt://"},
+			{"-qwdtt, -q", "Use qwdtt://config? format instead of wdtt:// (profile links only)"},
+			{"--sub [subscription]", "Show subscription links (URLs for `sub add`) instead of profile links (all subscriptions, or only the named one)"},
 		},
 		examples: []string{
 			"qwdtt share myserver",
 			"qwdtt share myserver -q",
+			"qwdtt share --sub",
+			"qwdtt share --sub turnplus",
 		},
 	},
 	"enable": {

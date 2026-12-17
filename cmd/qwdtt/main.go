@@ -13,7 +13,7 @@ import (
 	"github.com/qwdtt/qwdtt/internal/subscription"
 )
 
-const version = "1.5.1"
+const version = "1.5.2"
 
 func main() {
 	// Self-reexec: act as the embedded go_client child process.

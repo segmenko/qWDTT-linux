@@ -6,6 +6,7 @@ require (
 	github.com/godbus/dbus/v5 v5.2.2
 	github.com/google/nftables v0.3.0
 	github.com/google/uuid v1.6.0
+	github.com/mdp/qrterminal v1.0.1
 	github.com/pion/logging v0.2.4
 	github.com/pion/turn/v5 v5.0.12
 	github.com/sevlyar/go-daemon v0.1.7
@@ -31,6 +32,7 @@ require (
 	github.com/quic-go/qpack v0.6.0 // indirect
 	github.com/tam7t/hpkp v0.0.0-20160821193359-2b70b4024ed5 // indirect
 	golang.org/x/text v0.37.0 // indirect
+	rsc.io/qr v0.2.0 // indirect
 )
 
 require (
