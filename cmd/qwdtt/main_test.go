@@ -10,6 +10,7 @@ import (
 
 	"github.com/qwdtt/qwdtt/internal/config"
 	"github.com/qwdtt/qwdtt/internal/profile"
+	"github.com/qwdtt/qwdtt/internal/utils"
 )
 
 func TestCommands(t *testing.T) {
@@ -359,5 +360,64 @@ func TestCmdShareSub(t *testing.T) {
 	}
 	if got := strings.TrimSpace(out.String()); got != "wdtt://192.0.2.11:56000:0:0:fake:h2#plainprof" {
 		t.Fatalf("share plainprof = %q", got)
+	}
+}
+
+func TestCmdShareNoHash(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	profilesDir := filepath.Join(config.ConfigDir(), "profiles")
+	writeCmdProfile(t, profilesDir, "withhash", `{"peer":"192.0.2.11:56000","password":"fake","hashes":["h1","h2"],"workers":9}`)
+	writeCmdProfile(t, profilesDir, "nohashprof", `{"peer":"192.0.2.11:56000","password":"fake","workers":9}`)
+	subsDir := filepath.Join(config.ConfigDir(), "subscriptions")
+	writeCmdProfile(t, subsDir, "mysub", `{"url":"https://example.com/s.json","subscriptionName":"mysub","profiles":["withhash"]}`)
+
+	share := func(args ...string) string {
+		var out bytes.Buffer
+		if err := cmdShare(args, &out); err != nil {
+			t.Fatalf("cmdShare %v: %v (stdout: %q)", args, err, out.String())
+		}
+		return strings.TrimSpace(out.String())
+	}
+
+	// wdtt:// без флага сохраняет хеши, с --no-hash — вырезает.
+	if got, want := share("withhash"), "wdtt://192.0.2.11:56000:0:0:fake:h1,h2#withhash"; got != want {
+		t.Fatalf("share withhash = %q, want %q", got, want)
+	}
+	if got, want := share("withhash", "--no-hash"), "wdtt://192.0.2.11:56000:0:0:fake#withhash"; got != want {
+		t.Fatalf("share withhash --no-hash = %q, want %q", got, want)
+	}
+	// Порядок флага и имени не важен, работает и -no-hash.
+	if got, want := share("--no-hash", "withhash"), "wdtt://192.0.2.11:56000:0:0:fake#withhash"; got != want {
+		t.Fatalf("share --no-hash withhash = %q, want %q", got, want)
+	}
+	if got, want := share("withhash", "-no-hash"), "wdtt://192.0.2.11:56000:0:0:fake#withhash"; got != want {
+		t.Fatalf("share withhash -no-hash = %q, want %q", got, want)
+	}
+
+	// qwdtt:// с --no-hash: параметра hashes нет, остальное и roundtrip те же.
+	got := share("withhash", "-q", "--no-hash")
+	if strings.Contains(got, "hashes=") {
+		t.Fatalf("share -q --no-hash = %q, must not contain hashes=", got)
+	}
+	link, err := utils.ParseLink(got)
+	if err != nil {
+		t.Fatalf("ParseLink(%q): %v", got, err)
+	}
+	if link.IP != "192.0.2.11" || link.DTLSPort != "56000" || link.Password != "fake" || link.Name != "withhash" || len(link.Hashes) != 0 {
+		t.Fatalf("roundtrip link = %+v, want ip/port/pass/name сохранены, hashes пусты", link)
+	}
+	// qwdtt:// без флага по-прежнему с хешами.
+	if got := share("withhash", "-q"); !strings.Contains(got, "hashes=h1%2Ch2") {
+		t.Fatalf("share -q = %q, want hashes=h1%%2Ch2", got)
+	}
+
+	// Профиль без хешей: --no-hash ничего не меняет.
+	if got, want := share("nohashprof", "--no-hash"), "wdtt://192.0.2.11:56000:0:0:fake#nohashprof"; got != want {
+		t.Fatalf("share nohashprof --no-hash = %q, want %q", got, want)
+	}
+
+	// --sub флаг игнорирует: URL подписки печатается как сохранён.
+	if got, want := share("--sub", "mysub", "--no-hash"), "https://example.com/s.json"; got != want {
+		t.Fatalf("share --sub mysub --no-hash = %q, want %q", got, want)
 	}
 }

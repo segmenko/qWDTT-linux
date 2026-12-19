@@ -63,6 +63,41 @@ func TestParseWdttURLForms(t *testing.T) {
 	}
 }
 
+func TestParseQwdttConfigURLForms(t *testing.T) {
+	tests := []struct {
+		name     string
+		raw      string
+		hashes   []string
+		linkName string
+	}{
+		{
+			name:     "qwdtt with hashes",
+			raw:      "qwdtt://config?name=srv&peer=1.2.3.4:56000&pass=secret&hashes=h1,h2",
+			hashes:   []string{"h1", "h2"},
+			linkName: "srv",
+		},
+		{
+			name:     "qwdtt without hashes",
+			raw:      "qwdtt://config?name=srv&peer=1.2.3.4:56000&pass=secret",
+			linkName: "srv",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			link, err := ParseLink(tc.raw)
+			if err != nil {
+				t.Fatalf("ParseLink(%q): %v", tc.raw, err)
+			}
+			if link.IP != "1.2.3.4" || link.DTLSPort != "56000" || link.Password != "secret" || link.Name != tc.linkName {
+				t.Errorf("got %+v, want ip=1.2.3.4 port=56000 pass=secret name=%s", link, tc.linkName)
+			}
+			if len(link.Hashes) != len(tc.hashes) {
+				t.Errorf("hashes: got %v, want %v", link.Hashes, tc.hashes)
+			}
+		})
+	}
+}
+
 func TestParseWdttURLTooShort(t *testing.T) {
 	if _, err := ParseLink("wdtt://1.2.3.4:56000"); err == nil {
 		t.Fatal("expected error for 2-field link")
