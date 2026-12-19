@@ -139,7 +139,11 @@ in
         Global Device ID (16 hex characters).
         Can be a string, or a path to a file containing the ID
         (e.g. a sops-nix / agenix secret path).
+        Written to ~/.config/qwdtt/device_id for root and for every
+        user listed in `services.qwdtt.users` at activation time.
         If not set, will be generated automatically on first run.
+        A per-profile `deviceId` takes precedence over this global ID
+        for profiles declared in this module.
       '';
     };
 
@@ -333,26 +337,42 @@ in
     ];
 
     # -------------------------------------------------------------------------
-    # Global device id (root)
+    # Global device id (root + cfg.users)
     # -------------------------------------------------------------------------
     system.activationScripts.qwdtt-device-id = mkIf (cfg.deviceId != null) {
       deps = secretDeps;
       text =
         let id = resolveId cfg.deviceId;
         in ''
-          mkdir -p /root/.config/qwdtt
-          chmod 700 /root/.config/qwdtt
-          ${if id ? static then ''
-            printf '%s' ${escapeShellArg id.static} > /root/.config/qwdtt/device_id
-            chmod 600 /root/.config/qwdtt/device_id
-          '' else ''
-            if [ -r ${escapeShellArg id.runtime} ] && [ -s ${escapeShellArg id.runtime} ]; then
-              tr -d '\n\r' < ${escapeShellArg id.runtime} > /root/.config/qwdtt/device_id
-              chmod 600 /root/.config/qwdtt/device_id
-            else
-              echo "qwdtt: ERROR: device id file ${id.runtime} is missing or empty, device_id not written" >&2
+          for user in root ${escapeShellArgs cfg.users}; do
+            home="$(${pkgs.getent}/bin/getent passwd "$user" | cut -d: -f6)"
+            if [ -z "$home" ] || [ ! -d "$home" ]; then
+              continue
             fi
-          ''}
+
+            if [ ! -d "$home/.config" ]; then
+              mkdir -p "$home/.config"
+              chown "$user": "$home/.config"
+            fi
+            mkdir -p "$home/.config/qwdtt"
+            chmod 700 "$home/.config/qwdtt"
+            chown "$user": "$home/.config/qwdtt"
+
+            ${if id ? static then ''
+              printf '%s' ${escapeShellArg id.static} > "$home/.config/qwdtt/device_id"
+              chmod 600 "$home/.config/qwdtt/device_id"
+              chown "$user": "$home/.config/qwdtt/device_id"
+            '' else ''
+              rm -f "$home/.config/qwdtt/device_id"
+              if [ -r ${escapeShellArg id.runtime} ] && [ -s ${escapeShellArg id.runtime} ]; then
+                tr -d '\n\r' < ${escapeShellArg id.runtime} > "$home/.config/qwdtt/device_id"
+                chmod 600 "$home/.config/qwdtt/device_id"
+                chown "$user": "$home/.config/qwdtt/device_id"
+              else
+                echo "qwdtt: ERROR: device id file ${id.runtime} is missing or empty, device_id not written for $user" >&2
+              fi
+            ''}
+          done
         '';
     };
 
