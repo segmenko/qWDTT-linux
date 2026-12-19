@@ -350,16 +350,32 @@ func (c *Core) SendTunFD(f *os.File) error {
 	return nil
 }
 
-// Start запускает go_client подпроцесс и возвращает канал событий.
-func (c *Core) Start() (<-chan Event, error) {
+// isTeamsVkAuthMode reports whether mode selects VK Teams auth, which
+// mints its own call and needs no VK link hashes. An empty mode follows
+// the New() default ("teams"); matching is case-insensitive, mirroring
+// the child (setVkAuthMode in internal/goclient).
+func isTeamsVkAuthMode(mode string) bool {
+	trimmed := strings.TrimSpace(mode)
+	return trimmed == "" || strings.EqualFold(trimmed, "teams")
+}
+
+func (c *Core) validateForStart() error {
 	if c.cfg.PeerAddr == "" {
-		return nil, fmt.Errorf("PeerAddr is required")
+		return fmt.Errorf("PeerAddr is required")
 	}
-	if len(c.cfg.Hashes) == 0 {
-		return nil, fmt.Errorf("Hashes are required")
+	if len(c.cfg.Hashes) == 0 && !isTeamsVkAuthMode(c.cfg.VkAuthMode) {
+		return fmt.Errorf("Hashes are required")
 	}
 	if c.cfg.Password == "" {
-		return nil, fmt.Errorf("Password is required")
+		return fmt.Errorf("Password is required")
+	}
+	return nil
+}
+
+// Start запускает go_client подпроцесс и возвращает канал событий.
+func (c *Core) Start() (<-chan Event, error) {
+	if err := c.validateForStart(); err != nil {
+		return nil, err
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
