@@ -159,12 +159,13 @@ complete -c qwdtt -n "__qwdtt_seen_command show sh; and not __qwdtt_last_is_grou
 complete -c qwdtt -n "__qwdtt_seen_command show sh" -f -s group -l group -r -a "(__qwdtt_groups)" -d "Operate on all profiles in this group"
 complete -c qwdtt -n "__qwdtt_seen_command show sh" -s sub -l sub -d "Show all profiles managed by any subscription"
 
-# share - profile names, --sub flag (optional subscription name), -qwdtt flag
+# share - profile names, --sub flag (optional subscription name), -qwdtt and --no-hash flags
 complete -c qwdtt -n "__qwdtt_seen_command share; and not __qwdtt_last_is -sub --sub" -f -a "(__qwdtt_all_profiles)" -d "Profile"
 complete -c qwdtt -n "__qwdtt_seen_command share; and __qwdtt_last_is -sub --sub" -f -a "(__qwdtt_subscriptions)" -d "Subscription"
 complete -c qwdtt -n "__qwdtt_seen_command share" -f -s sub -l sub -d "Show share links of subscription profiles (optionally only the named subscription)"
 complete -c qwdtt -n "__qwdtt_seen_command share" -f -s qwdtt -l qwdtt -d "Generate qwdtt://config? URL format instead of wdtt://"
 complete -c qwdtt -n "__qwdtt_seen_command share" -f -s q -l q -d "Alias for -qwdtt"
+complete -c qwdtt -n "__qwdtt_seen_command share" -f -l no-hash -d "Omit VK hashes from profile link"
 
 # remove/rm - all profile names, -group flag, confirmation bypass
 complete -c qwdtt -n "__qwdtt_seen_command remove rm; and not __qwdtt_last_is_group_flag" -f -a "(__qwdtt_all_profiles)" -d "Profile"

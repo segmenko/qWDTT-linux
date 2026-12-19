@@ -87,7 +87,7 @@ _qwdtt_completions() {
                 local sub_names=$(qwdtt __complete_subscriptions 2>/dev/null)
                 COMPREPLY=( $(compgen -W "$sub_names" -- "$cur") )
             elif [[ $cur == -* ]]; then
-                 COMPREPLY=( $(compgen -W "-qwdtt -q --qwdtt --q --sub -sub" -- "$cur") )
+                 COMPREPLY=( $(compgen -W "-qwdtt -q --qwdtt --q --sub -sub -no-hash --no-hash" -- "$cur") )
             elif [[ $COMP_CWORD -ge 2 && $cur != -* ]]; then
                 local all_profiles=$(qwdtt __complete_all 2>/dev/null)
                 COMPREPLY=( $(compgen -W "$all_profiles" -- "$cur") )

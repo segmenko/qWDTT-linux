@@ -82,11 +82,19 @@ qwdtt add myserver 'wdtt://IP:56000:56001:0:PASS:HASH1,HASH2'
   Хешей: 2
 ```
 
-Режим **teams** не требует хешей — тогда часть `:HASH1,HASH2` в ссылке можно опустить.
+Режим **teams** не требует хешей — тогда часть `:HASH1,HASH2` в ссылке можно опустить:
+
+```bash
+qwdtt add myserver 'wdtt://IP:56000:0:0:PASS#myserver'
+# или получить такую ссылку из существующего профиля:
+qwdtt share myserver --no-hash
+```
+
+Ссылку всегда берите в кавычки: `>`, `&` и `#` интерпретирует shell (подробно — в разделе [«Форматы ссылок»](#форматы-ссылок)).
 
 ### 2. Профиль по ссылке `qwdtt://config`
 
-Тот же профиль, но ссылка — с query-параметрами; имя берётся из параметра `name`. Кавычки обязательны: `&` в bash — оператор фона.
+Тот же профиль, но ссылка — с query-параметрами; имя берётся из параметра `name`. Кавычки обязательны: `&` shell трактует как оператор фона, `>` — как перенаправление вывода, `#` может начать комментарий.
 
 ```bash
 qwdtt add 'qwdtt://config?name=office&peer=IP:56000&pass=PASS&hashes=HASH1,HASH2'
@@ -397,7 +405,7 @@ cp completions/qwdtt.fish ~/.config/fish/completions/
 wget https://go.dev/dl/go1.26.0.linux-amd64.tar.gz
 
 # Для arm64 (ARM64):
-wget https://go.dev/dl/go1.26.0.linux-arm64.tar.gz
+# wget https://go.dev/dl/go1.26.0.linux-arm64.tar.gz
 
 sudo tar -C /usr/local -xzf go1.26.0.linux-*.tar.gz
 export PATH=$PATH:/usr/local/go/bin
@@ -410,7 +418,7 @@ cd qWDTT-linux
 go build -mod=vendor -trimpath -ldflags="-s -w" -o qwdtt ./cmd/qwdtt
 
 # Для arm64 (ARM64):
-GOARCH=arm64 go build -mod=vendor -trimpath -ldflags="-s -w" -o qwdtt ./cmd/qwdtt
+# GOARCH=arm64 go build -mod=vendor -trimpath -ldflags="-s -w" -o qwdtt ./cmd/qwdtt
 
 ## Опционально: переместить в /usr/local/bin для доступа без полного пути
 # sudo mv qwdtt /usr/local/bin/
@@ -503,6 +511,8 @@ qwdtt rm myserver mysrv2                   # удалить несколько �
 
 qwdtt share myserver                       # share-ссылка wdtt:// (+ QR-код в терминале)
 qwdtt share myserver -qwdtt                # то же в формате qwdtt://config (alias -q)
+qwdtt share myserver --no-hash             # wdtt:// без VK-хешей (в teams не нужны)
+qwdtt share myserver -q --no-hash          # qwdtt://config без параметра hashes
 qwdtt share --sub                          # ссылки (URL) всех подписок — для `sub add`
 qwdtt share --sub <подписка>               # только ссылка указанной подписки
 qwdtt share myserver | wl-copy             # скопировать ссылку в буфер (Wayland)
@@ -525,7 +535,7 @@ qwdtt share myserver | wl-copy             # скопировать ссылку
 | `list [группы…] [флаги]` (`ls`) | Список профилей, в т.ч. по группам |
 | `show <name…>` (`sh`) | Подробности профилей |
 | `enable <name…>` (`en`) / `disable <name…>` (`dis`) | Включить / выключить профили |
-| `share <name> [-q]` \| `share --sub [подписка]` | Ссылка на профиль (+ QR-код в терминале); `--sub` — ссылки (URL) подписок |
+| `share <name> [-q] [--no-hash]` \| `share --sub [подписка]` | Ссылка на профиль (+ QR-код в терминале); `--no-hash` вырезает VK-хеши из ссылки профиля; `--sub` — ссылки (URL) подписок |
 | `import <file.json\|file.zip> [--dry-run]` | Импорт профилей (`--dry-run` — только просмотр) |
 | `bl <подкоманда>` | Файл обхода: `add/list/remove/find/init/load/unload` (подробно ниже) |
 | `subscription <подкоманда>` (`sub`) | Подписки: `add/remove/show/move/update` (подробно ниже) |
@@ -727,6 +737,12 @@ wdtt://IP:DTLSPort:PORT2:PORT3:password:hash1,hash2#Name
 ```
 Пример: `wdtt://1.2.3.4:56000:56001:0:pass:hash1,hash2#MyServer`
 
+В режиме `teams` хеши не нужны — часть `:hash1,hash2` можно опустить:
+```
+wdtt://IP:DTLSPort:0:0:password#Name
+```
+Пример: `wdtt://1.2.3.4:56000:0:0:pass#MyServer`. Такую ссылку без хешей собирает `qwdtt share <имя> --no-hash` (для `qwdtt://config` флаг убирает параметр `hashes`; с `-q` — `qwdtt share <имя> -q --no-hash`). На профиль флаг не влияет: хеши остаются в профиле и только не попадают в ссылку.
+
 **2. qwdtt://config (query-параметры, более гибкий):**
 ```
 qwdtt://config?name=Имя&peer=IP:DTLSPort&hashes=hash1,hash2&workers=18&port=9000&pass=пароль
@@ -734,20 +750,25 @@ qwdtt://config?name=Имя&peer=IP:DTLSPort&hashes=hash1,hash2&workers=18&port=9
 Параметры:
 - `name` — имя профиля (обязательно для `qwdtt add <URL>`)
 - `peer` — адрес сервера в формате `IP:PORT` (обязательно)
-- `hashes` — хеши через запятую (в режиме `teams` не нужны)
+- `hashes` — хеши через запятую (в режиме `teams` не нужны; `share --no-hash` опускает их в обоих форматах ссылок)
 - `workers` — количество воркеров (по умолчанию 9)
 - `port` — локальный порт прослушивания (по умолчанию 9000)
 - `pass` — пароль (обязательно)
 
 Оба формата поддерживаются в команде `add` и для `share -qwdtt` (alias `-q`).
 
-> **Важно для bash**: ссылка **qwdtt://config?** содержит символы `&`, которые bash интерпретирует как оператор фонового выполнения. **Обязательно закавычивайте** URL в кавычки:
-
+> **Важно: кавычки обязательны в любом shell** (bash, zsh, fish). Символы `>`, `&` и `#` в ссылках интерпретирует shell, а не `qwdtt`:
+> - `>` — перенаправление вывода: всё после него уйдёт в файл, а до `qwdtt` дойдёт обрезанная ссылка (обычно с ошибкой «не указаны обязательные поля»);
+> - `&` — оператор фона (в `qwdtt://config?…`);
+> - `#` — может начать комментарий и отрезать имя/остаток ссылки.
+>
+> **Всегда берите ссылку в одинарные кавычки:**
+>
 > ```bash
-> # Правильно (одинарные кавычки):
+> qwdtt add myserver 'wdtt://1.2.3.4:56000:0:0:pass#MyServer'
 > qwdtt add 'qwdtt://config?name=WLRUS&peer=1.2.3.4:56000&pass=secret'
+> qwdtt share myserver --no-hash | wl-copy
 > ```
-> В fish или zsh эта проблема отсутствует.
 
 ## Управление профилями
 

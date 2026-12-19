@@ -149,16 +149,19 @@ var commandHelp = map[string]helpEntry{
 		},
 	},
 	"share": {
-		synopsis: "share <name> [-qwdtt|-q] | share --sub [subscription]",
+		synopsis: "share <name> [-qwdtt|-q] [--no-hash] | share --sub [subscription]",
 		summary:  "Show a profile share link and QR code; --sub shows subscription links",
-		usage:    "qwdtt share <name> [-qwdtt|-q]\n  qwdtt share --sub [subscription]",
+		usage:    "qwdtt share <name> [-qwdtt|-q] [--no-hash]\n  qwdtt share --sub [subscription]",
 		flags: []helpFlag{
 			{"-qwdtt, -q", "Use qwdtt://config? format instead of wdtt:// (profile links only)"},
+			{"--no-hash", "Omit VK hashes from the profile link (profile links only; teams mode does not need them)"},
 			{"--sub [subscription]", "Show subscription links (URLs for `sub add`) instead of profile links (all subscriptions, or only the named one)"},
 		},
 		examples: []string{
 			"qwdtt share myserver",
 			"qwdtt share myserver -q",
+			"qwdtt share myserver --no-hash",
+			"qwdtt share myserver -q --no-hash",
 			"qwdtt share --sub",
 			"qwdtt share --sub turnplus",
 		},

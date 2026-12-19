@@ -1671,13 +1671,17 @@ func cmdLog(args []string, stdout, stderr io.Writer) error {
 
 // buildShareLink собирает share-ссылку профиля в обычном (wdtt://) или
 // qwdtt://config формате.
-func buildShareLink(prof *profile.ProfileData, name string, useQwdtt bool) string {
+func buildShareLink(prof *profile.ProfileData, name string, useQwdtt bool, noHash bool) string {
+	hashesToShare := prof.Hashes
+	if noHash {
+		hashesToShare = nil
+	}
 	if useQwdtt {
 		l := &utils.WdttLink{
 			IP:       strings.Split(prof.PeerAddr, ":")[0],
 			DTLSPort: strings.Split(prof.PeerAddr, ":")[1],
 			Password: prof.Password,
-			Hashes:   prof.Hashes,
+			Hashes:   hashesToShare,
 			Name:     name,
 			Workers:  prof.Workers,
 			Port:     strings.TrimPrefix(prof.Listen, "127.0.0.1:"),
@@ -1685,8 +1689,8 @@ func buildShareLink(prof *profile.ProfileData, name string, useQwdtt bool) strin
 		return utils.BuildQwdttConfigURL(l)
 	}
 	hashes := ""
-	if len(prof.Hashes) > 0 {
-		hashes = ":" + strings.Join(prof.Hashes, ",")
+	if len(hashesToShare) > 0 {
+		hashes = ":" + strings.Join(hashesToShare, ",")
 	}
 	return fmt.Sprintf("wdtt://%s:%s:0:0:%s%s#%s", linkIP(prof.PeerAddr), linkPort(prof.PeerAddr), prof.Password, hashes, name)
 }
@@ -1719,6 +1723,7 @@ func printShareLink(stdout io.Writer, label, name, link string) {
 func cmdShare(args []string, stdout io.Writer) error {
 	useQwdtt := false
 	subFlag := false
+	noHash := false
 	var positional string
 	for _, a := range args {
 		if strings.HasPrefix(a, "-") {
@@ -1727,6 +1732,8 @@ func cmdShare(args []string, stdout io.Writer) error {
 				useQwdtt = true
 			case "sub":
 				subFlag = true
+			case "no-hash":
+				noHash = true
 			}
 			continue
 		}
@@ -1737,8 +1744,8 @@ func cmdShare(args []string, stdout io.Writer) error {
 
 	if subFlag {
 		// --sub [подписка]: ссылка (URL) подписки, которой можно поделиться
-		// для последующего `qwdtt sub add <url>`. Флаг -q здесь не применим:
-		// URL подписки печатается как сохранён.
+		// для последующего `qwdtt sub add <url>`. Флаги -q и --no-hash здесь
+		// не применимы: URL подписки печатается как сохранён.
 		var subs []string
 		if positional != "" {
 			if !subscription.IsSubscriptionName(positional) {
@@ -1769,13 +1776,13 @@ func cmdShare(args []string, stdout io.Writer) error {
 	}
 
 	if positional == "" {
-		return errors.New("usage: qwdtt share <name> [-qwdtt|-q] | qwdtt share --sub [subscription]")
+		return errors.New("usage: qwdtt share <name> [-qwdtt|-q] [--no-hash] | qwdtt share --sub [subscription]")
 	}
 	prof, err := profile.LoadProfile(positional)
 	if err != nil {
 		return fmt.Errorf("не удалось загрузить профиль '%s': %w", positional, err)
 	}
-	printShareLink(stdout, "Профиль", positional, buildShareLink(prof, positional, useQwdtt))
+	printShareLink(stdout, "Профиль", positional, buildShareLink(prof, positional, useQwdtt, noHash))
 	return nil
 }
 
