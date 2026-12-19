@@ -36,8 +36,8 @@ func TestDaemonStateWriterTransitions(t *testing.T) {
 	w.write(daemon.PhaseConnecting, "")
 	read(daemon.PhaseConnecting, "", 2)
 
-	w.write(daemon.PhaseRunning, "finlyandiya-1")
-	read(daemon.PhaseRunning, "finlyandiya-1", 3)
+	w.write(daemon.PhaseRunning, "prof1")
+	read(daemon.PhaseRunning, "prof1", 3)
 
 	// Следующая попытка: current обязан очиститься на Connecting.
 	writeDaemonState(daemon.PhaseConnecting, "")
@@ -55,9 +55,9 @@ func TestAutoswitchCurrentFromState(t *testing.T) {
 	if got := autoswitchCurrentFromState(); got != "" {
 		t.Fatalf("before any write: %q, want empty", got)
 	}
-	w.write(daemon.PhaseRunning, "germaniya-2")
-	if got := autoswitchCurrentFromState(); got != "germaniya-2" {
-		t.Fatalf("after running: %q, want germaniya-2", got)
+	w.write(daemon.PhaseRunning, "prof2")
+	if got := autoswitchCurrentFromState(); got != "prof2" {
+		t.Fatalf("after running: %q, want prof2", got)
 	}
 	w.write(daemon.PhaseConnecting, "")
 	if got := autoswitchCurrentFromState(); got != "" {

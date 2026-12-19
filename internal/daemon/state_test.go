@@ -17,16 +17,16 @@ func TestCmdlineBelongsToDaemon(t *testing.T) {
 		profile string
 		want    bool
 	}{
-		{"regular positional", "qwdtt\x00con\x00finlyandiya-1\x00--mode\x00raw\x00", "finlyandiya-1", true},
-		{"regular other profile", "qwdtt\x00con\x00finlyandiya-1\x00--mode\x00raw\x00", "germaniya-2", false},
+		{"regular positional", "qwdtt\x00con\x00prof1\x00--mode\x00raw\x00", "prof1", true},
+		{"regular other profile", "qwdtt\x00con\x00prof1\x00--mode\x00raw\x00", "prof2", false},
 		{"autoswitch long", "qwdtt\x00con\x00--auto-switch\x00--mode\x00raw\x00", "autoswitch", true},
-		{"autoswitch short with start profile", "qwdtt\x00con\x00finlyandiya-1\x00-auto-switch\x00", "autoswitch", true},
-		{"autoswitch daemon is not regular profile", "qwdtt\x00con\x00finlyandiya-1\x00-auto-switch\x00", "finlyandiya-1", false},
-		{"child never daemon", "qwdtt\x00__GO_CLIENT_CHILD__\x00finlyandiya-1\x00", "finlyandiya-1", false},
+		{"autoswitch short with start profile", "qwdtt\x00con\x00prof1\x00-auto-switch\x00", "autoswitch", true},
+		{"autoswitch daemon is not regular profile", "qwdtt\x00con\x00prof1\x00-auto-switch\x00", "prof1", false},
+		{"child never daemon", "qwdtt\x00__GO_CLIENT_CHILD__\x00prof1\x00", "prof1", false},
 		{"child never autoswitch", "qwdtt\x00__GO_CLIENT_CHILD__\x00-auto-switch\x00", "autoswitch", false},
 		{"short name substring in token", "qwdtt\x00con\x00hzx1\x00", "hz", false},
 		{"short name as token", "qwdtt\x00con\x00hz\x00", "hz", true},
-		{"profile name inside path token", "qwdtt\x00con\x00-bl-file\x00/home/u/finlyandiya-1.json\x00", "finlyandiya-1", false},
+		{"profile name inside path token", "qwdtt\x00con\x00-bl-file\x00/home/u/prof1.json\x00", "prof1", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -40,7 +40,7 @@ func TestCmdlineBelongsToDaemon(t *testing.T) {
 func TestWriteReadRemoveState(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 
-	want := DaemonState{PID: 4242, Profile: "autoswitch", Mode: "raw", Phase: PhaseRunning, CurrentProfile: "finlyandiya-1", Seq: 7}
+	want := DaemonState{PID: 4242, Profile: "autoswitch", Mode: "raw", Phase: PhaseRunning, CurrentProfile: "prof1", Seq: 7}
 	if err := WriteState(want); err != nil {
 		t.Fatal(err)
 	}

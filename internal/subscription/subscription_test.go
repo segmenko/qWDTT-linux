@@ -17,8 +17,8 @@ func TestApplySubscriptionPreservesPriorities(t *testing.T) {
 		name string
 		prio int
 	}{
-		{"germaniya-2", 100},
-		{"finlyandiya-1", 80},
+		{"prof2", 100},
+		{"prof1", 80},
 		{"stale-old", 55},
 	}
 	var oldNames []string
@@ -36,8 +36,8 @@ func TestApplySubscriptionPreservesPriorities(t *testing.T) {
 		_, _ = w.Write([]byte(`{
 			"subscriptionName": "turnplus",
 			"profiles": [
-				{"name": "germaniya-2", "peer": "2.2.2.2:56000", "password": "new1"},
-				{"name": "finlyandiya-1", "peer": "3.3.3.3:56000", "password": "new2"},
+				{"name": "prof2", "peer": "2.2.2.2:56000", "password": "new1"},
+				{"name": "prof1", "peer": "3.3.3.3:56000", "password": "new2"},
 				{"name": "newprofile", "peer": "4.4.4.4:56000", "password": "new3"}
 			]
 		}`))
@@ -54,7 +54,7 @@ func TestApplySubscriptionPreservesPriorities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantCreated := map[string]bool{"germaniya-2": true, "finlyandiya-1": true, "newprofile": true}
+	wantCreated := map[string]bool{"prof2": true, "prof1": true, "newprofile": true}
 	if len(created) != len(wantCreated) {
 		t.Fatalf("created = %v, want %v", created, wantCreated)
 	}
@@ -78,8 +78,8 @@ func TestApplySubscriptionPreservesPriorities(t *testing.T) {
 		peer string
 		prio int
 	}{
-		{"germaniya-2", "2.2.2.2:56000", 100},
-		{"finlyandiya-1", "3.3.3.3:56000", 80},
+		{"prof2", "2.2.2.2:56000", 100},
+		{"prof1", "3.3.3.3:56000", 80},
 		{"newprofile", "4.4.4.4:56000", 0},
 	}
 	for _, tc := range checks {

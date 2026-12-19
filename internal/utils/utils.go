@@ -302,7 +302,7 @@ func FormatBytes(b int64) string {
 // NormalizeImportName normalizes an import name for use as a profile name:
 // transliterates Cyrillic, keeps only [a-z0-9-_.], collapses repeated
 // separators into a single dash and lowercases the result
-// ("Germaniya--1" -> "germaniya-1").
+// ("Example--1" -> "example-1").
 func NormalizeImportName(name string) string {
 	name = strings.TrimSpace(name)
 	name = TransliterateCyrillic(name)
