@@ -923,6 +923,15 @@ func cmdShow(args []string, stdout io.Writer) error {
 		return errors.New("usage: qwdtt show <name1> [name2] ...")
 	}
 
+	// Глобальный Device ID читаем только для отображения: show не должен
+	// создавать файл (GetOrCreateDeviceID пишет его при отсутствии).
+	globalDeviceID := ""
+	if data, err := os.ReadFile(config.DeviceIDPath()); err == nil {
+		if id := strings.TrimSpace(string(data)); len(id) == 16 {
+			globalDeviceID = id
+		}
+	}
+
 	var hadErrors bool
 	for idx, name := range names {
 		prof, err := profile.LoadProfile(name)
@@ -942,6 +951,14 @@ func cmdShow(args []string, stdout io.Writer) error {
 		fmt.Fprintf(stdout, "  Listen: %s\n", prof.Listen)
 		fmt.Fprintf(stdout, "  Workers: %d\n", prof.Workers)
 		fmt.Fprintf(stdout, "  Priority: %d\n", prof.Priority)
+		switch {
+		case prof.DeviceID != "" && prof.DeviceID != globalDeviceID:
+			fmt.Fprintf(stdout, "  Device ID: %s\n", prof.DeviceID)
+		case globalDeviceID != "":
+			fmt.Fprintf(stdout, "  Device ID: %s (global)\n", globalDeviceID)
+		default:
+			fmt.Fprintf(stdout, "  Device ID: не задан (global)\n")
+		}
 		if len(prof.Groups) > 0 {
 			fmt.Fprintf(stdout, "  Groups: %s\n", strings.Join(prof.Groups, ", "))
 		}

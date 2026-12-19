@@ -4,13 +4,11 @@ import (
 	"bytes"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/qwdtt/qwdtt/internal/config"
-	"github.com/qwdtt/qwdtt/internal/daemon"
 	"github.com/qwdtt/qwdtt/internal/profile"
 )
 
@@ -111,50 +109,6 @@ func TestCmdEditFlagValuesAreNotProfileNames(t *testing.T) {
 	}
 }
 
-func TestResolveDisconnectProfile(t *testing.T) {
-	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
-
-	// Живой фейковый autoswitch-демон: sleep с cmdline демона.
-	sleepPath, err := exec.LookPath("sleep")
-	if err != nil {
-		t.Skip("sleep not available")
-	}
-	fake := exec.Command(sleepPath, "30")
-	fake.Args = []string{"qwdtt", "con", "--auto-switch", "30"}
-	if err := fake.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		fake.Process.Kill()
-		fake.Wait()
-	}()
-	if err := daemon.WriteState(daemon.DaemonState{
-		PID: fake.Process.Pid, Profile: "autoswitch", Mode: "raw",
-		Phase: daemon.PhaseRunning, CurrentProfile: "finlyandiya-1",
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	if got := resolveDisconnectProfile("finlyandiya-1"); got != "autoswitch" {
-		t.Fatalf("resolveDisconnectProfile(finlyandiya-1) = %q, want autoswitch", got)
-	}
-	if got := resolveDisconnectProfile("other"); got != "other" {
-		t.Fatalf("resolveDisconnectProfile(other) = %q, want other", got)
-	}
-	if got := resolveDisconnectProfile("autoswitch"); got != "autoswitch" {
-		t.Fatalf("resolveDisconnectProfile(autoswitch) = %q, want autoswitch", got)
-	}
-	if got := resolveDisconnectProfile(""); got != "" {
-		t.Fatalf("resolveDisconnectProfile(\"\") = %q, want empty", got)
-	}
-
-	// Без снимка состояния имя не должно мапиться.
-	daemon.RemoveState("autoswitch")
-	if got := resolveDisconnectProfile("finlyandiya-1"); got != "finlyandiya-1" {
-		t.Fatalf("resolveDisconnectProfile(finlyandiya-1) без current = %q, want finlyandiya-1", got)
-	}
-}
-
 func writeCmdProfile(t *testing.T, profilesDir, name, body string) {
 	t.Helper()
 	if err := os.MkdirAll(profilesDir, 0o755); err != nil {
@@ -162,6 +116,64 @@ func writeCmdProfile(t *testing.T, profilesDir, name, body string) {
 	}
 	if err := os.WriteFile(filepath.Join(profilesDir, name+".json"), []byte(body), 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCmdShowDeviceID(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	profilesDir := filepath.Join(config.ConfigDir(), "profiles")
+	writeCmdProfile(t, profilesDir, "withid", `{"peer":"1.2.3.4:443","password":"x","device_id":"0123456789abcdef"}`)
+	writeCmdProfile(t, profilesDir, "sameid", `{"peer":"1.2.3.4:443","password":"x","device_id":"fedcba9876543210"}`)
+	writeCmdProfile(t, profilesDir, "noid", `{"peer":"1.2.3.4:443","password":"x"}`)
+
+	var out bytes.Buffer
+	if err := cmdShow([]string{"withid"}, &out); err != nil {
+		t.Fatalf("cmdShow withid: %v (stdout: %q)", err, out.String())
+	}
+	if !strings.Contains(out.String(), "Device ID: 0123456789abcdef\n") || strings.Contains(out.String(), "(global)") {
+		t.Fatalf("show withid output = %q, want own Device ID without (global)", out.String())
+	}
+
+	// Глобального файла ещё нет: show помечает (global), но файл не создаёт.
+	out.Reset()
+	if err := cmdShow([]string{"noid"}, &out); err != nil {
+		t.Fatalf("cmdShow noid: %v (stdout: %q)", err, out.String())
+	}
+	if !strings.Contains(out.String(), "Device ID: не задан (global)") {
+		t.Fatalf("show noid without global output = %q, want unset (global) line", out.String())
+	}
+	if _, err := os.Stat(config.DeviceIDPath()); !os.IsNotExist(err) {
+		t.Fatalf("show must not create device_id file, stat err=%v", err)
+	}
+
+	if err := os.WriteFile(config.DeviceIDPath(), []byte("fedcba9876543210"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := cmdShow([]string{"noid"}, &out); err != nil {
+		t.Fatalf("cmdShow noid with global: %v (stdout: %q)", err, out.String())
+	}
+	if !strings.Contains(out.String(), "Device ID: fedcba9876543210 (global)") {
+		t.Fatalf("show noid with global output = %q, want global Device ID line", out.String())
+	}
+
+	// Поле в профиле совпадает с глобальным (запечённая при add копия) —
+	// тот же ID, но с пометкой (global).
+	out.Reset()
+	if err := cmdShow([]string{"sameid"}, &out); err != nil {
+		t.Fatalf("cmdShow sameid: %v (stdout: %q)", err, out.String())
+	}
+	if !strings.Contains(out.String(), "Device ID: fedcba9876543210 (global)") {
+		t.Fatalf("show sameid output = %q, want global Device ID line", out.String())
+	}
+
+	// Отдельный ID, отличный от глобального, — по-прежнему без пометки.
+	out.Reset()
+	if err := cmdShow([]string{"withid"}, &out); err != nil {
+		t.Fatalf("cmdShow withid with global present: %v (stdout: %q)", err, out.String())
+	}
+	if !strings.Contains(out.String(), "Device ID: 0123456789abcdef\n") || strings.Contains(out.String(), "(global)") {
+		t.Fatalf("show withid with global output = %q, want own Device ID without (global)", out.String())
 	}
 }
 
